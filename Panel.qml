@@ -84,7 +84,13 @@ Panel {
   readonly property int sidebarWidth: showWorkspacePreview ? Style.space(260) : Style.space(156)
   readonly property int previewHeight: Style.space(148)
   readonly property int paneMinHeight: Style.space(248)
-  readonly property var appLibrary: bar && bar.shell ? bar.shell.appLibrary : null
+  readonly property var hostAppLibrary: bar && bar.shell ? bar.shell.appLibrary : null
+  readonly property var appLibrary: hostAppLibrary || localAppLibrary
+
+  LocalAppLibrary {
+    id: localAppLibrary
+    enabled: !root.hostAppLibrary
+  }
   readonly property int installedAppCount: {
     var lib = root.appLibrary
     var _ = DesktopEntries.applications.values
@@ -284,7 +290,9 @@ Panel {
   }
 
   function setCenterHoverRevealSuppressed(value) {
-    if (root.bar && "centerHoverRevealSuppressed" in root.bar)
+    if (root.bar && typeof root.bar.setCenterHoverRevealSuppressed === "function")
+      root.bar.setCenterHoverRevealSuppressed(value)
+    else if (root.bar && "centerHoverRevealSuppressed" in root.bar)
       root.bar.centerHoverRevealSuppressed = value
   }
 

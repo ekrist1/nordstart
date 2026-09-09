@@ -58,6 +58,14 @@ Re-syncing after an edit needs `omarchy-restart-shell`, not
 `omarchy-shell shell rescanPlugins`: the latter reloads the plugin entry but the QML engine keeps
 its already-compiled `Panel.qml`, so the running shell quietly carries on with the old code.
 
+## Omarchy 4.0.3 compatibility
+
+Nordstart falls back to its own desktop-app catalog and Quickshell icon lookup
+when Omarchy does not expose `shell.appLibrary` to bar widgets. App search keeps
+the same scoring and hidden-entry filtering. Older hosts that expose the library
+continue to use it. With the fallback, newly installed themed icons may require
+a shell restart if Qt has cached the icon theme.
+
 ## Keyboard shortcut
 
 Add this to `~/.config/hypr/bindings.lua`:

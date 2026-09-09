@@ -8,6 +8,7 @@ import Quickshell.Wayland
 import qs.Commons
 import qs.Ui
 import "NordstartModel.js" as Model
+import "AppIcons.js" as AppIcons
 
 // Workspace pills plus the Nordstart launcher. Nordstart clones the stock
 // workspace widget, so the pills replace (rather than duplicate) Omarchy's
@@ -104,7 +105,8 @@ BarWidget {
   }
 
   function iconSource(icon) {
-    return root.appLibrary && icon ? root.appLibrary.iconSource(icon) : ""
+    return root.appLibrary ? root.appLibrary.iconSource(icon)
+      : AppIcons.iconSource(icon, Quickshell.iconPath, Util.fileUrl)
   }
 
   function focusWorkspace(id) {
@@ -271,7 +273,8 @@ BarWidget {
         // On a filled tile the label has to invert; an empty workspace fades
         // instead of relying on a border to say it is empty.
         readonly property color label: workspacePill.focused
-          ? (root.bar ? root.bar.themeContrastForeground : Color.background)
+          ? (root.bar && root.bar.themeContrastForeground !== undefined
+              ? root.bar.themeContrastForeground : Color.background)
           : Qt.rgba(ink.r, ink.g, ink.b, workspacePill.occupied ? 1.0 : 0.45)
 
         readonly property bool occupied: info.occupied

@@ -12,8 +12,8 @@ const os = require("node:os")
 const cp = require("node:child_process")
 
 const ROOT = path.join(__dirname, "..")
-const QML_FILES = ["Panel.qml", "BarWidget.qml"]
-const JS_FILES = ["NordstartModel.js", "StoreModel.js"]
+const QML_FILES = ["Panel.qml", "BarWidget.qml", "LocalAppLibrary.qml"]
+const JS_FILES = ["NordstartModel.js", "StoreModel.js", "AppSearch.js", "AppIcons.js"]
 
 function read(file) {
   return fs.readFileSync(path.join(ROOT, file), "utf8")
