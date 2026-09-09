@@ -167,13 +167,36 @@ and lives outside this repo — treat those as an external API surface, not some
   reports `exitCode === 0`, so `exitStatus` is what says the run actually finished.
 
   Companion footer buttons (left of logout/reboot/poweroff) open Nordtema and Nordsettings.
-  Detection is `FileView` for Nordtema's CLI / `install.sh`, and `pluginRegistry` for
-  Nordsettings. Opening a present companion goes through the host (`shell.summon` for the
-  Nordtema menu route `style.nordtema`, `bar.summonBarWidget` for Nordsettings) so this
-  plugin never embeds those UIs. A missing companion confirms, then
+  Detection is `FileView` for Nordtema's CLI / `install.sh`; for Nordsettings it is
+  `pluginRegistry` when the host offers one, else a `FileView` on the plugin's installed
+  `manifest.json` plus `Model.barLayoutHasWidget(bar.layoutConfig, id)`. Opening a present
+  companion goes through the host (`shell.summon` for the Nordtema menu route
+  `style.nordtema`, `bar.summonBarWidget` for Nordsettings) so this plugin never embeds
+  those UIs. A missing companion confirms, then
   `omarchy-launch-floating-terminal-with-presentation` runs `omarchy theme install` or
   `omarchy plugin add` — same rule as the store, never clone or enable from here.
   Install URLs live as constants in `NordstartModel.js` (`companionInstallCommand`).
+
+  **From Omarchy 4.0.3 a third-party bar widget gets facades, not the host objects.**
+  `Bar.qml` injects a `PluginBarApi` as `bar`, whose `shell` is a `PluginShellApi` scoped to
+  this plugin's own id. Three consequences the companion buttons hit, all of which shipped
+  as "the button does nothing":
+
+  1. `shell.summon(id)` **returns false** for anything this plugin does not own, and
+     `Hyprland`-style fire-and-forget is not the issue — it fails silently by returning, not
+     by throwing or by being absent. So a `typeof shell.summon === "function"` guard passes
+     and the fallback never runs. `summonCompanion()` tests the *return value* and then
+     falls through to `omarchy-shell shell summon`, whose IpcHandler on `shell.qml` is
+     unscoped. Anything reached through `shell.*` needs the same treatment.
+  2. `shell.pluginRegistry` and `bar.findPanelWidget` / `bar.summonBarWidget` do not exist on
+     the facades, so "is Nordsettings installed / on the bar?" has no host answer. The
+     manifest on disk and `bar.layoutConfig` (a deep copy the facade does mirror) replace
+     them; the registry branches stay for older hosts.
+  3. `shell.appLibrary` is null unless the plugin declares kind `menu` — that is what
+     `LocalAppLibrary.qml` / `AppSearch.js` / `AppIcons.js` exist for.
+
+  `bar.run`, `bar.layoutConfig` and `shell.updateEntryInline` (own id only) do survive, which
+  is why `persistSettings` still works.
 - **`BarWidget.qml`** — replaces the stock workspace widget through `clonedFrom`, renders compact
   workspace-number/app-icon pills, and owns their hover window list / optional live preview. It
   also keeps the 3×3 launcher entry point, lazily loads `Panel.qml` via a `Loader`, wires up the

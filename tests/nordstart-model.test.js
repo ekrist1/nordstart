@@ -298,6 +298,35 @@ test("companion catalog labels, keys, and install commands", () => {
   assert.equal(Model.companionInstallCommand("settings", settingsInstalled), null)
 })
 
+test("an installed companion that is off the bar is enabled through the terminal", () => {
+  const onBar = { settingsInstalled: true, settingsOnBar: true }
+  const offBar = { settingsInstalled: true, settingsOnBar: false }
+  assert.equal(Model.companionEnableCommand({}), null)
+  assert.equal(Model.companionEnableCommand(onBar), null)
+  const enable = Model.companionEnableCommand(offBar)
+  assert.equal(enable.mode, "argv")
+  assert.equal(enable.argv[0], "omarchy-launch-floating-terminal-with-presentation")
+  assert.equal(enable.argv[1], "omarchy plugin enable io.github.ekrist1.nordsettings --section right")
+})
+
+test("barLayoutHasWidget finds a companion in the scoped bar layout", () => {
+  const layout = {
+    left: [{ id: "io.github.ekrist1.nordstart" }, { id: "omarchy.menu" }],
+    center: [],
+    right: [{ id: "io.github.ekrist1.nordsettings" }, { id: "omarchy.tray" }]
+  }
+  assert.equal(Model.barLayoutHasWidget(layout, Model.companionSettingsId()), true)
+  assert.equal(Model.barLayoutHasWidget(layout, "omarchy.clock"), false)
+  // A facade that hands back nothing must not read as "on the bar".
+  assert.equal(Model.barLayoutHasWidget(null, Model.companionSettingsId()), false)
+  assert.equal(Model.barLayoutHasWidget({}, Model.companionSettingsId()), false)
+  assert.equal(Model.barLayoutHasWidget(layout, ""), false)
+  // Older layouts wrote a bare id string rather than an entry object.
+  assert.equal(Model.barLayoutHasWidget({ right: ["omarchy.tray"] }, "omarchy.tray"), true)
+  // A non-array region (a stray object) must not throw.
+  assert.equal(Model.barLayoutHasWidget({ right: { id: "omarchy.tray" } }, "omarchy.tray"), false)
+})
+
 test("findRunningToplevels returns every window of an app, workspace-ordered", () => {
   const a = toplevel("ghostty", "one", { address: "0xA" })
   const b = toplevel("ghostty", "two", { address: "0xB" })

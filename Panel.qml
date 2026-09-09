@@ -162,17 +162,23 @@ Panel {
     return shell && shell.pluginRegistry ? shell.pluginRegistry : null
   }
   readonly property int pluginRegistryRevision: root.pluginRegistry ? root.pluginRegistry.registryRevision : 0
+  // Omarchy 4.0.3 gives a bar-widget plugin a scoped facade, so the registry is
+  // usually null here. The manifest on disk and `bar.layoutConfig` answer the
+  // same two questions without it; the registry branches stay for older hosts.
   readonly property bool nordsettingsInstalled: {
     var _ = root.pluginRegistryRevision
     var plugins = root.pluginRegistry ? root.pluginRegistry.installedPlugins : null
-    return !!(plugins && plugins[Model.companionSettingsId()])
+    if (plugins) return !!plugins[Model.companionSettingsId()]
+    return nordsettingsManifestFile.present
   }
   readonly property bool nordsettingsOnBar: {
     var _ = root.pluginRegistryRevision
     var __ = root.bar ? root.bar.moduleSlots : null
     if (root.pluginRegistry && typeof root.pluginRegistry.inBar === "function")
       return root.pluginRegistry.inBar(Model.companionSettingsId()) === true
-    return root.findCompanionWidget(Model.companionSettingsId()) !== null
+    if (root.findCompanionWidget(Model.companionSettingsId()) !== null) return true
+    return Model.barLayoutHasWidget(root.bar ? root.bar.layoutConfig : null,
+      Model.companionSettingsId())
   }
   readonly property var companionFacts: ({
     themeCli: root.nordtemaCliPresent,
@@ -492,6 +498,20 @@ Panel {
     return root.bar && root.bar.shell ? root.bar.shell : null
   }
 
+  // `shell.summon` is scoped to what this plugin owns from Omarchy 4.0.3 on, so
+  // summoning a companion returns false rather than throwing. Fall through to
+  // the shell's own IPC route, which is not scoped, instead of trusting it.
+  function summonCompanion(id, payloadJson) {
+    var shell = root.companionShell()
+    if (shell && typeof shell.summon === "function"
+        && shell.summon(id, payloadJson || "") === true) return true
+    var command = "omarchy-shell shell summon " + id
+      + (payloadJson ? " " + Util.shellQuote(payloadJson) : "")
+    if (root.bar && typeof root.bar.run === "function") root.bar.run(command)
+    else Util.execDetached(command)
+    return true
+  }
+
   function openCompanion(id) {
     if (root.confirmingAny) return
     if (id === "theme") {
@@ -521,33 +541,16 @@ Panel {
 
   function openThemeMenu() {
     var payload = "{\"menu\":\"" + Model.companionThemeMenu() + "\"}"
-    var shell = root.companionShell()
     root.close()
-    Qt.callLater(function() {
-      if (shell && typeof shell.summon === "function")
-        shell.summon("omarchy.menu", payload)
-      else if (root.bar)
-        root.bar.run("omarchy-shell shell summon omarchy.menu " + Util.shellQuote(payload))
-      else
-        Util.execDetached("omarchy-shell shell summon omarchy.menu " + Util.shellQuote(payload))
-    })
+    Qt.callLater(function() { root.summonCompanion("omarchy.menu", payload) })
   }
 
   function openSettingsPanel() {
     if (root.bar && typeof root.bar.summonBarWidget === "function"
         && root.bar.summonBarWidget(Model.companionSettingsId()))
       return
-    var shell = root.companionShell()
-    if (shell && typeof shell.summon === "function") {
-      root.close()
-      Qt.callLater(function() { shell.summon(Model.companionSettingsId(), "") })
-      return
-    }
     root.close()
-    if (root.bar)
-      root.bar.run("omarchy-shell shell summon " + Model.companionSettingsId())
-    else
-      Util.execDetached("omarchy-shell shell summon " + Model.companionSettingsId())
+    Qt.callLater(function() { root.summonCompanion(Model.companionSettingsId(), "") })
   }
 
   function enableSettingsWidget() {
@@ -557,10 +560,10 @@ Panel {
       Qt.callLater(function() { root.openSettingsPanel() })
       return
     }
+    var command = Model.companionEnableCommand(root.companionFacts)
+    if (!command) return
     root.close()
-    var command = "omarchy plugin enable " + Model.companionSettingsId() + " --section right"
-    if (root.bar) root.bar.run(command)
-    else Util.execDetached(command)
+    Util.execArgv(command.argv)
   }
 
   function requestCompanionInstall(id) {
@@ -1133,6 +1136,21 @@ Panel {
     id: nordtemaDirFile
     property bool present: false
     path: Quickshell.env("HOME") + "/.config/omarchy/themes/nordtema/install.sh"
+    watchChanges: true
+    printErrors: false
+    onLoaded: present = true
+    onLoadFailed: present = false
+    onFileChanged: reload()
+  }
+
+  // Stands in for the plugin registry, which a scoped bar-widget facade no
+  // longer carries. `omarchy plugin add` clones into ~/.config/omarchy/plugins,
+  // so a readable manifest there means Nordsettings is installed.
+  FileView {
+    id: nordsettingsManifestFile
+    property bool present: false
+    path: Quickshell.env("HOME") + "/.config/omarchy/plugins/"
+      + Model.companionSettingsId() + "/manifest.json"
     watchChanges: true
     printErrors: false
     onLoaded: present = true

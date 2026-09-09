@@ -1339,6 +1339,25 @@ function companionThemeMenu() {
   return COMPANION_THEME_MENU
 }
 
+// Omarchy 4.0.3 hands a bar-widget plugin a scoped facade instead of the host
+// Bar/ShellRoot, so `shell.pluginRegistry` and `bar.findPanelWidget` are gone.
+// `bar.layoutConfig` survives as a deep copy of the bar layout, which is enough
+// to answer "is this widget on the bar?" without the registry.
+function barLayoutHasWidget(layoutConfig, pluginId) {
+  var id = String(pluginId || "")
+  if (!id || !layoutConfig) return false
+  for (var region in layoutConfig) {
+    var entries = layoutConfig[region]
+    if (!entries || typeof entries.length !== "number") continue
+    for (var i = 0; i < entries.length; i++) {
+      var entry = entries[i]
+      var entryId = entry && typeof entry === "object" ? entry.id : entry
+      if (String(entryId || "") === id) return true
+    }
+  }
+  return false
+}
+
 // facts.themeCli: nordtema CLI is executable (install.sh has been run)
 // facts.themeDir: the theme tree is on disk (clone without install.sh)
 // facts.settingsInstalled: plugin is in the shell registry
@@ -1432,6 +1451,22 @@ function companionInstallCommand(id, facts) {
   }
 
   return null
+}
+
+// Installed but not on the bar. The scoped plugin facade has no registry to
+// call putBarWidget on, so this goes to the same floating terminal the install
+// uses — `omarchy plugin enable` owns any prompt, exactly as the store rule
+// requires.
+function companionEnableCommand(facts) {
+  var f = companionFacts(facts)
+  if (!f.settingsInstalled || f.settingsOnBar) return null
+  return {
+    mode: "argv",
+    argv: [
+      COMPANION_TERMINAL,
+      "omarchy plugin enable " + COMPANION_SETTINGS_ID + " --section right"
+    ]
+  }
 }
 
 // `hasScratchpad` is optional and last: without it this behaves exactly as it
