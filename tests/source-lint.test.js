@@ -12,7 +12,7 @@ const os = require("node:os")
 const cp = require("node:child_process")
 
 const ROOT = path.join(__dirname, "..")
-const QML_FILES = ["Panel.qml", "BarWidget.qml", "LocalAppLibrary.qml"]
+const QML_FILES = ["Panel.qml", "BarWidget.qml", "LocalAppLibrary.qml", "SwitchOverlay.qml"]
 const JS_FILES = ["NordstartModel.js", "StoreModel.js", "AppSearch.js", "AppIcons.js"]
 
 function read(file) {
@@ -259,6 +259,21 @@ test("lint: the running shell is newer than the installed plugin", (t) => {
 // Consumed by PanelKeyCatcher before onTextKey ever sees them.
 const RESERVED_KEYS = new Set(["h", "j", "k", "l", "x"])
 
+// The letters live in two tables in NordstartModel.js: PANEL_KEYS (read by
+// both keyboard modes and the `?` sheet) and COMPANIONS. A duplicate key in
+// either is legal JS -- the first matching entry simply wins -- so it has to
+// be caught here.
+function tableKeys(source, name) {
+  const start = source.indexOf(`var ${name} = `)
+  if (start < 0) return []
+  // Each table ends at the first bracket that closes it at column 0: PANEL_KEYS
+  // is an array, COMPANIONS an object.
+  const end = source.indexOf(name === "PANEL_KEYS" ? "\n]" : "\n}", start)
+  const body = source.slice(start, end)
+  return [...body.matchAll(/\bkey:\s*"([^"]+)"/g)].map((m) => m[1])
+}
+
+// Any letter still compared inline in the key handlers, bypassing the table.
 function extractBoundKeys(source) {
   const body = source.slice(source.indexOf("onTextKey:"))
   const out = []
@@ -284,19 +299,22 @@ function keyCollisions(keys) {
 }
 
 test("lint: every panel key is bound once and is actually reachable", () => {
-  const keys = extractBoundKeys(read("Panel.qml"))
-  // The companion keys live in NordstartModel.js's COMPANIONS table, so they
-  // are invisible to the scan above and have to be folded in by hand.
   const model = read("NordstartModel.js")
-  const companionKeys = [...model.matchAll(/key:\s*"([a-z])"/g)].map((m) => m[1])
+  const panelKeys = tableKeys(model, "PANEL_KEYS")
+  const companionKeys = tableKeys(model, "COMPANIONS")
+  const inline = extractBoundKeys(read("Panel.qml"))
 
-  assert.ok(keys.length > 0, "found no key bindings to check — the scan broke")
-  assert.deepEqual(keyCollisions([...keys, ...companionKeys]), [])
+  assert.ok(panelKeys.length > 5, "found no PANEL_KEYS entries — the scan broke")
+  assert.equal(companionKeys.length, 2, "expected the two companion keys — the scan broke")
+  assert.deepEqual(keyCollisions([...panelKeys, ...companionKeys, ...inline]), [])
 })
 
 test("lint: the key-collision scan can actually fail", () => {
   // A lint that cannot fail is worthless (CLAUDE.md).
   assert.equal(extractBoundKeys('onTextKey: if (key === "w") {} if (key === "m") {}').length, 2)
+  assert.equal(tableKeys('var PANEL_KEYS = [\n  { key: "a" },\n  { key: "a" }\n]\n', "PANEL_KEYS").length, 2)
+  assert.equal(keyCollisions(tableKeys('var PANEL_KEYS = [\n  { key: "a" },\n  { key: "a" }\n]\n', "PANEL_KEYS")).length, 1,
+    "a key repeated inside the table must be reported")
   assert.equal(keyCollisions(["w", "m"]).length, 0)
   assert.equal(keyCollisions(["w", "w"]).length, 1, "a duplicate must be reported")
   assert.equal(keyCollisions(["j"]).length, 1, "a PanelKeyCatcher-reserved key must be reported")

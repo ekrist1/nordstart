@@ -949,6 +949,8 @@ function runningStateFor(appId, entry, index, userAliases) {
 // the search field types a plain `n`, so it uses Ctrl+N instead.
 function catalogHint(record, searchFocused) {
   if (!record) return ""
+  // Calculator, file and web rows have nothing to spawn a second copy of.
+  if (record.kind) return searchExtraHint(record)
   var go = record.running && record.workspaceId > 0
     ? "\u21b5 go to " + record.workspaceId
     : "\u21b5 open"
@@ -1180,9 +1182,10 @@ function windowHint(row, searchFocused) {
   return "↵ focus · " + (searchFocused ? "^m" : "m") + " move"
 }
 
-function searchPlaceholder(view) {
+function searchPlaceholder(view, searchFirst) {
   if (view === "store") return "search apps and packages..."
   if (view === "windows") return "search windows..."
+  if (searchFirst && view !== "apps") return "type to search..."
   return "search apps..."
 }
 
@@ -1506,4 +1509,566 @@ function moveCursor(section, workspaceId, pinnedIndex, dx, dy, workspaceCount, p
   var next = row * columns + col + 1
   if (next > workspaceCount) next = workspaceCount
   return cursorIndex("workspaces", next, pinnedIndex, workspaceCount, pinnedCount)
+}
+
+// ------------------------------------------------------------- panel keys
+//
+// Every single-letter panel action, in one table. Shortcuts-first mode reads
+// it as bare letters through PanelKeyCatcher's textKey. Search-first mode,
+// where the search field owns the keyboard and a bare letter has to type,
+// reads the same table as Ctrl+letter. The help view lists it. One table is
+// what keeps the two modes and the cheat sheet from drifting apart.
+//
+// `ctrl: false` marks an entry with no Ctrl form: `q` and `/` only exist to
+// reach a search field that search-first mode has already focused.
+//
+// Letters PanelKeyCatcher consumes before textKey (h j k l x) can never be
+// bound here; tests/source-lint.test.js enforces that, and that no key
+// repeats across this table and COMPANIONS.
+var PANEL_KEYS = [
+  { key: "q", action: "search", label: "search", ctrl: false },
+  { key: "/", action: "search", label: "search", ctrl: false },
+  { key: "a", action: "apps", label: "all apps" },
+  { key: "w", action: "windows", label: "windows" },
+  { key: "o", action: "overview", label: "overview" },
+  { key: "s", action: "store", label: "app store" },
+  { key: "m", action: "move", label: "move a window to a workspace" },
+  { key: "p", action: "pin", label: "pin / unpin (all apps)" },
+  { key: "n", action: "new", label: "new window of the app" },
+  { key: "r", action: "refresh", label: "check plugin updates (store)" },
+  { key: "?", action: "help", label: "keyboard shortcuts", ctrl: false }
+]
+
+function parseKeyboardMode(value) {
+  return String(value || "").toLowerCase().indexOf("shortcut") >= 0 ? "shortcuts" : "search"
+}
+
+// `viaCtrl` is true for search-first mode's Ctrl+letter. Returns an action
+// name, "companion:<id>", or "" for an unbound key.
+function panelKeyAction(key, viaCtrl) {
+  var value = String(key || "").toLowerCase()
+  if (!value) return ""
+  for (var i = 0; i < PANEL_KEYS.length; i++) {
+    var entry = PANEL_KEYS[i]
+    if (entry.key !== value) continue
+    if (viaCtrl && entry.ctrl === false) return ""
+    return entry.action
+  }
+  var companionId = companionForKey(value)
+  return companionId ? "companion:" + companionId : ""
+}
+
+// The on-screen hint for a key, honest about which form is live.
+function keyHint(key, searchFirst) {
+  var value = String(key || "")
+  if (!value) return ""
+  return searchFirst ? "^" + value : value
+}
+
+function panelActionKey(action) {
+  for (var i = 0; i < PANEL_KEYS.length; i++) {
+    if (PANEL_KEYS[i].action === action) return PANEL_KEYS[i].key
+  }
+  return ""
+}
+
+// Rows for the `?` cheat sheet: { keys, label }.
+function shortcutHelp(searchFirst, workspaceCount) {
+  var last = clampWorkspaceCount(workspaceCount)
+  var rows = []
+  if (searchFirst) {
+    rows.push({ keys: "type", label: "search apps, recent files, the web" })
+    rows.push({ keys: "=", label: "math and units: =2*21, =12 km to mi" })
+    rows.push({ keys: "1–" + last, label: "go to workspace (empty search)" })
+    rows.push({ keys: "0", label: "scratchpad (empty search)" })
+    rows.push({ keys: "←↑↓→", label: "move the cursor" })
+  } else {
+    rows.push({ keys: "1–" + last, label: "go to workspace" })
+    rows.push({ keys: "0", label: "scratchpad" })
+    rows.push({ keys: "hjkl ←↑↓→", label: "move the cursor" })
+  }
+  rows.push({ keys: "↵", label: "open / go to" })
+  rows.push({ keys: "tab", label: "next bar panel" })
+  rows.push({ keys: "esc", label: "back, then close" })
+  for (var i = 0; i < PANEL_KEYS.length; i++) {
+    var entry = PANEL_KEYS[i]
+    if (entry.action === "help") continue
+    if (searchFirst && entry.ctrl === false) continue
+    // Two keys, one action: list the pair once.
+    if (!searchFirst && entry.key === "/") continue
+    rows.push({
+      keys: searchFirst ? keyHint(entry.key, true) : (entry.key === "q" ? "q /" : entry.key),
+      label: entry.label
+    })
+  }
+  for (var id in COMPANIONS) {
+    rows.push({ keys: keyHint(COMPANIONS[id].key, searchFirst), label: COMPANIONS[id].label.toLowerCase() })
+  }
+  rows.push({ keys: searchFirst ? "^x" : "x", label: "uninstall (store)" })
+  // F1 carries no event.text, so PanelKeyCatcher never forwards it; only the
+  // search field, which sees raw events, can take it.
+  rows.push({ keys: searchFirst ? "? f1" : "?", label: "this sheet" })
+  return rows
+}
+
+// ------------------------------------------------------ workspace switching
+
+// Neighbour of `id` on the launcher's grid. left/right walk the numbers in a
+// line (1 → 2 → 3 → 4), which is what Super+digit muscle memory expects;
+// up/down jump a row. Both stop at the edge. next/prev wrap. Returns `id`
+// itself when there is nowhere to go.
+function gridNeighbor(id, direction, count, columns) {
+  var n = clampWorkspaceCount(count)
+  var cols = Math.trunc(Number(columns))
+  if (!(cols > 0)) cols = 3
+  var current = Math.trunc(Number(id))
+  if (!(current >= 1 && current <= n)) current = 1
+  var dir = String(direction || "").toLowerCase()
+  var target = current
+  if (dir === "left") target = current - 1
+  else if (dir === "right") target = current + 1
+  else if (dir === "up") target = current - cols
+  else if (dir === "down") target = current + cols
+  else if (dir === "next") target = current >= n ? 1 : current + 1
+  else if (dir === "prev" || dir === "previous") target = current <= 1 ? n : current - 1
+  return target >= 1 && target <= n ? target : current
+}
+
+// The pill next to `current` in the bar's visible list, or 0. When the
+// focused workspace is not among the pills, step from where it would sit.
+function adjacentBarWorkspace(ids, current, step) {
+  if (!ids || !ids.length || !step) return 0
+  var value = Math.trunc(Number(current))
+  var index = -1
+  for (var i = 0; i < ids.length; i++) {
+    if (ids[i] === value) { index = i; break }
+  }
+  if (index < 0) {
+    for (var j = 0; j < ids.length; j++) {
+      if (ids[j] > value) { index = step > 0 ? j - 1 : j; break }
+    }
+    if (index < 0) index = step > 0 ? ids.length - 1 : ids.length
+  }
+  var next = index + (step > 0 ? 1 : -1)
+  if (next < 0 || next >= ids.length) return 0
+  return ids[next]
+}
+
+// One entry per window on a workspace, for the launcher's icon strips:
+// { items: [{ icon, address, name, activated }], extra }. `extra` counts the
+// windows past `max`, so a tile can say "+2" rather than lie by omission.
+function workspaceWindowIcons(workspace, desktopEntries, userAliases, max) {
+  var out = { items: [], extra: 0 }
+  if (!workspace || !workspace.toplevels) return out
+  var values = workspace.toplevels.values || []
+  var limit = Math.trunc(Number(max))
+  if (!(limit > 0)) limit = 4
+  var total = 0
+  for (var i = 0; i < values.length; i++) {
+    var top = values[i]
+    if (!top) continue
+    total++
+    if (out.items.length >= limit) continue
+    var cls = toplevelClass(top)
+    var entry = lookupEntry(cls, desktopEntries, userAliases)
+    out.items.push({
+      icon: entry && entry.icon ? String(entry.icon) : cls,
+      address: toplevelAddress(top),
+      name: shortAppName(entry ? entry.name : "", cls) || cls,
+      activated: top.activated === true
+    })
+  }
+  out.extra = Math.max(0, total - out.items.length)
+  return out
+}
+
+// --------------------------------------------------------------- calculator
+//
+// A recursive-descent parser, never eval(): the input is whatever the user
+// typed into a launcher. Supports + - * / % ^, parentheses, unary minus,
+// implicit multiplication before a name or bracket (2pi, 3(4+1)), the
+// constants pi/e/tau and one-argument functions. `,` reads as a decimal
+// point, since there are no multi-argument functions for it to separate.
+
+var CALC_CONSTANTS = { pi: Math.PI, e: Math.E, tau: Math.PI * 2 }
+var CALC_FUNCTIONS = {
+  sqrt: Math.sqrt, cbrt: Math.cbrt, abs: Math.abs,
+  sin: Math.sin, cos: Math.cos, tan: Math.tan,
+  asin: Math.asin, acos: Math.acos, atan: Math.atan,
+  ln: Math.log, log: Math.log10, log2: Math.log2, exp: Math.exp,
+  round: Math.round, floor: Math.floor, ceil: Math.ceil
+}
+
+function calcTokens(src) {
+  var tokens = []
+  var i = 0
+  while (i < src.length) {
+    var c = src.charAt(i)
+    if (/\s/.test(c)) { i++; continue }
+    var num = /^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?/i.exec(src.slice(i))
+    if (num) {
+      tokens.push({ type: "num", value: parseFloat(num[0]) })
+      i += num[0].length
+      continue
+    }
+    var name = /^[a-z][a-z0-9]*/i.exec(src.slice(i))
+    if (name) {
+      tokens.push({ type: "name", value: name[0].toLowerCase() })
+      i += name[0].length
+      continue
+    }
+    if ("+-*/%^()".indexOf(c) >= 0) {
+      tokens.push({ type: "op", value: c })
+      i++
+      continue
+    }
+    return null
+  }
+  return tokens
+}
+
+function evaluateExpression(text) {
+  var src = String(text || "").trim()
+  if (src.charAt(0) === "=") src = src.slice(1)
+  src = src.replace(/,/g, ".").replace(/[×∗]/g, "*").replace(/÷/g, "/").replace(/−/g, "-")
+  if (!src.trim()) return null
+  var tokens = calcTokens(src)
+  if (!tokens || !tokens.length) return null
+  var pos = 0
+
+  function peek() { return tokens[pos] || null }
+  function isOp(tok, value) { return tok && tok.type === "op" && tok.value === value }
+
+  function parseExpr() {
+    var left = parseTerm()
+    while (isOp(peek(), "+") || isOp(peek(), "-")) {
+      var op = tokens[pos++].value
+      var right = parseTerm()
+      left = op === "+" ? left + right : left - right
+    }
+    return left
+  }
+  function parseTerm() {
+    var left = parseUnary()
+    for (;;) {
+      var tok = peek()
+      if (isOp(tok, "*") || isOp(tok, "/") || isOp(tok, "%")) {
+        pos++
+        var right = parseUnary()
+        if (tok.value === "*") left = left * right
+        else if (tok.value === "/") left = left / right
+        else left = left % right
+      } else if (tok && (tok.type === "name" || isOp(tok, "("))) {
+        left = left * parseUnary()
+      } else {
+        return left
+      }
+    }
+  }
+  function parseUnary() {
+    if (isOp(peek(), "-")) { pos++; return -parseUnary() }
+    if (isOp(peek(), "+")) { pos++; return parseUnary() }
+    return parsePower()
+  }
+  function parsePower() {
+    var base = parsePrimary()
+    if (isOp(peek(), "^")) {
+      pos++
+      return Math.pow(base, parseUnary())
+    }
+    return base
+  }
+  function parsePrimary() {
+    var tok = tokens[pos++]
+    if (!tok) throw new Error("end")
+    if (tok.type === "num") return tok.value
+    if (isOp(tok, "(")) {
+      var inner = parseExpr()
+      if (!isOp(tokens[pos++], ")")) throw new Error("paren")
+      return inner
+    }
+    if (tok.type === "name") {
+      if (CALC_FUNCTIONS[tok.value]) {
+        if (!isOp(tokens[pos++], "(")) throw new Error("call")
+        var arg = parseExpr()
+        if (!isOp(tokens[pos++], ")")) throw new Error("paren")
+        return CALC_FUNCTIONS[tok.value](arg)
+      }
+      if (CALC_CONSTANTS[tok.value] !== undefined) return CALC_CONSTANTS[tok.value]
+    }
+    throw new Error("token")
+  }
+
+  try {
+    var value = parseExpr()
+    if (pos !== tokens.length) return null
+    return isFinite(value) ? value : null
+  } catch (e) {
+    return null
+  }
+}
+
+// 0.1 + 0.2 must read 0.3, and huge or tiny results must stay readable.
+// `precision` is significant digits: 12 for arithmetic, fewer for a unit
+// conversion, where 7.45645430685 mi is noise rather than accuracy.
+function formatNumber(value, precision) {
+  var digits = Math.trunc(Number(precision))
+  if (!(digits > 0 && digits <= 21)) digits = 12
+  var n = Number(value)
+  if (!isFinite(n)) return ""
+  if (n === 0) return "0"
+  var abs = Math.abs(n)
+  if (abs >= 1e15 || abs < 1e-6) return n.toExponential(6).replace(/\.?0+e/, "e")
+  return String(parseFloat(n.toPrecision(digits)))
+}
+
+// A calculator row only for something that is clearly arithmetic: an `=`
+// prefix, or an operator or function call alongside a digit. "7zip" and a
+// bare "2048" stay app searches.
+function calculatorResult(query) {
+  var q = String(query || "").trim()
+  if (!q) return null
+  var forced = q.charAt(0) === "="
+  if (!forced) {
+    if (!/\d/.test(q)) return null
+    if (!/[+\-*/%^×÷(]/.test(q.replace(/^[-+]/, ""))) return null
+  }
+  var value = evaluateExpression(q)
+  if (value === null) return null
+  return { value: value, display: formatNumber(value) }
+}
+
+// ---------------------------------------------------------- unit conversion
+//
+// Offline and static: length, mass, volume, data, time, speed, temperature.
+// Currency needs live rates, so it is deliberately absent.
+
+var UNIT_TABLE = {
+  length: {
+    mm: 0.001, cm: 0.01, dm: 0.1, m: 1, km: 1000,
+    "in": 0.0254, ft: 0.3048, yd: 0.9144, mi: 1609.344, nmi: 1852
+  },
+  mass: { mg: 0.001, g: 1, kg: 1000, t: 1e6, oz: 28.349523125, lb: 453.59237, st: 6350.29318 },
+  volume: {
+    ml: 0.001, cl: 0.01, dl: 0.1, l: 1, tsp: 0.00492892159, tbsp: 0.0147867648,
+    floz: 0.0295735296, cup: 0.2365882365, pt: 0.473176473, qt: 0.946352946, gal: 3.785411784
+  },
+  data: {
+    b: 1, kb: 1e3, mb: 1e6, gb: 1e9, tb: 1e12,
+    kib: 1024, mib: 1048576, gib: 1073741824, tib: 1099511627776
+  },
+  time: { ms: 0.001, s: 1, min: 60, h: 3600, d: 86400, wk: 604800 },
+  speed: { "m/s": 1, "km/h": 1 / 3.6, mph: 0.44704, kn: 0.514444444 }
+}
+
+var UNIT_ALIASES = {
+  millimeter: "mm", millimeters: "mm", millimetre: "mm", millimetres: "mm",
+  centimeter: "cm", centimeters: "cm", centimetre: "cm", centimetres: "cm",
+  meter: "m", meters: "m", metre: "m", metres: "m",
+  kilometer: "km", kilometers: "km", kilometre: "km", kilometres: "km",
+  inch: "in", inches: "in", "\"": "in", foot: "ft", feet: "ft", "'": "ft",
+  yard: "yd", yards: "yd", mile: "mi", miles: "mi",
+  gram: "g", grams: "g", kilo: "kg", kilos: "kg", kilogram: "kg", kilograms: "kg",
+  tonne: "t", tonnes: "t", ounce: "oz", ounces: "oz", lbs: "lb", pound: "lb", pounds: "lb", stone: "st",
+  liter: "l", liters: "l", litre: "l", litres: "l", milliliter: "ml", millilitre: "ml",
+  cups: "cup", pint: "pt", pints: "pt", quart: "qt", quarts: "qt", gallon: "gal", gallons: "gal",
+  byte: "b", bytes: "b",
+  sec: "s", secs: "s", second: "s", seconds: "s", mins: "min", minute: "min", minutes: "min",
+  hr: "h", hrs: "h", hour: "h", hours: "h", day: "d", days: "d", week: "wk", weeks: "wk",
+  kmh: "km/h", kph: "km/h", mps: "m/s", knot: "kn", knots: "kn", kt: "kn",
+  c: "°c", celsius: "°c", f: "°f", fahrenheit: "°f", k: "k", kelvin: "k"
+}
+
+var TEMPERATURE_UNITS = { "°c": true, "°f": true, k: true }
+
+function normalizeUnit(raw) {
+  var value = String(raw || "").toLowerCase().trim()
+  if (!value) return ""
+  if (value === "°c" || value === "°f") return value
+  if (value.charAt(0) === "°") value = value.slice(1)
+  if (UNIT_ALIASES[value] !== undefined) return UNIT_ALIASES[value]
+  return value
+}
+
+function unitCategory(unit) {
+  if (TEMPERATURE_UNITS[unit]) return "temperature"
+  for (var category in UNIT_TABLE) {
+    if (UNIT_TABLE[category][unit] !== undefined) return category
+  }
+  return ""
+}
+
+function toKelvin(value, unit) {
+  if (unit === "°c") return value + 273.15
+  if (unit === "°f") return (value - 32) * 5 / 9 + 273.15
+  return value
+}
+
+function fromKelvin(value, unit) {
+  if (unit === "°c") return value - 273.15
+  if (unit === "°f") return (value - 273.15) * 9 / 5 + 32
+  return value
+}
+
+var UNIT_LABELS = {
+  "°c": "°C", "°f": "°F", k: "K", l: "L", ml: "mL", cl: "cL", dl: "dL",
+  b: "B", kb: "kB", mb: "MB", gb: "GB", tb: "TB", kib: "KiB", mib: "MiB", gib: "GiB", tib: "TiB"
+}
+
+function unitLabel(unit) {
+  return UNIT_LABELS[unit] || unit
+}
+
+// "12 km to mi", "100f in c", "5.5 lbs as kg". Null when it does not parse
+// or the two units measure different things. A leading `=` is allowed, for
+// the same reason as in the calculator: in search-first mode a digit typed
+// into an empty search switches workspace, so `=` is how a query starts with
+// a number.
+function convertUnits(query) {
+  var match = /^\s*=?\s*(-?\d+(?:[.,]\d+)?)\s*([a-z°"'\/]+)\s+(?:to|in|as)\s+([a-z°"'\/]+)\s*$/i.exec(String(query || ""))
+  if (!match) return null
+  var amount = parseFloat(match[1].replace(",", "."))
+  var from = normalizeUnit(match[2])
+  var to = normalizeUnit(match[3])
+  var category = unitCategory(from)
+  if (!category || category !== unitCategory(to) || from === to) return null
+  var value
+  if (category === "temperature") value = fromKelvin(toKelvin(amount, from), to)
+  else value = amount * UNIT_TABLE[category][from] / UNIT_TABLE[category][to]
+  if (!isFinite(value)) return null
+  var display = formatNumber(value, 6)
+  return {
+    value: value,
+    display: display + " " + unitLabel(to),
+    plain: display,
+    text: formatNumber(amount) + " " + unitLabel(from) + " = " + display + " " + unitLabel(to)
+  }
+}
+
+// ------------------------------------------------------------ recent files
+//
+// GTK's shared ~/.local/share/recently-used.xbel. Parsed once per file change,
+// not per keystroke; matching is then a scan of at most `limit` records.
+
+function decodeXmlEntities(text) {
+  return String(text || "")
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"")
+    .replace(/&apos;/g, "'").replace(/&#39;/g, "'").replace(/&amp;/g, "&")
+}
+
+function parseRecentFiles(xml, home, limit) {
+  var out = []
+  var seen = ({})
+  var cap = Math.trunc(Number(limit))
+  if (!(cap > 0)) cap = 200
+  var homeDir = String(home || "")
+  var re = /<bookmark\b([^>]*)>/g
+  var match
+  var text = String(xml || "")
+  while ((match = re.exec(text)) !== null) {
+    var attrs = match[1]
+    var href = /\bhref="([^"]*)"/.exec(attrs)
+    if (!href) continue
+    var url = decodeXmlEntities(href[1])
+    if (url.indexOf("file://") !== 0) continue
+    var path
+    try {
+      path = decodeURIComponent(url.slice("file://".length))
+    } catch (e) {
+      continue
+    }
+    if (!path || seen[path]) continue
+    seen[path] = true
+    var stamp = /\b(?:modified|visited|added)="([^"]*)"/.exec(attrs)
+    var slash = path.lastIndexOf("/")
+    var dir = slash > 0 ? path.slice(0, slash) : "/"
+    if (homeDir && dir.indexOf(homeDir) === 0) dir = "~" + dir.slice(homeDir.length)
+    out.push({ path: path, name: path.slice(slash + 1), dir: dir, stamp: stamp ? stamp[1] : "" })
+  }
+  // ISO-8601 stamps sort correctly as strings.
+  out.sort(function(a, b) { return a.stamp < b.stamp ? 1 : a.stamp > b.stamp ? -1 : 0 })
+  return out.slice(0, cap)
+}
+
+// Every word of the query must appear in the file name; a name that starts
+// with the query ranks first. Recency breaks ties (the input is sorted).
+function matchRecentFiles(files, query, limit) {
+  var q = String(query || "").trim().toLowerCase()
+  if (q.length < 2 || !files) return []
+  var words = q.split(/\s+/)
+  var starts = []
+  var rest = []
+  var cap = Math.trunc(Number(limit))
+  if (!(cap > 0)) cap = 3
+  for (var i = 0; i < files.length; i++) {
+    var name = String(files[i].name || "").toLowerCase()
+    var all = true
+    for (var w = 0; w < words.length; w++) {
+      if (name.indexOf(words[w]) < 0) { all = false; break }
+    }
+    if (!all) continue
+    if (name.indexOf(q) === 0) starts.push(files[i])
+    else rest.push(files[i])
+  }
+  return starts.concat(rest).slice(0, cap)
+}
+
+// ------------------------------------------------------------- web search
+
+// Only http(s) templates, so a setting cannot turn Enter into a file:// or
+// custom-scheme launch. `%s` marks the query; without it the query is
+// appended.
+function webSearchUrl(template, query) {
+  var t = String(template || "").trim()
+  var q = String(query || "").trim()
+  if (!t || !q || !/^https?:\/\//i.test(t)) return ""
+  var encoded = encodeURIComponent(q)
+  return t.indexOf("%s") >= 0 ? t.split("%s").join(encoded) : t + encoded
+}
+
+function urlHost(url) {
+  var match = /^https?:\/\/([^\/?#]+)/i.exec(String(url || ""))
+  return match ? match[1].replace(/^www\./, "") : ""
+}
+
+var GLYPH_CALC = "󰃬"
+var GLYPH_CONVERT = "󰓡"
+var GLYPH_FILE = "󰈤"
+var GLYPH_WEB = "󰖟"
+
+// Non-app rows for the all-apps list, split by where they go: `before` the
+// app matches (a computed answer is the top hit, as in Spotlight) and
+// `after` them (recent files, then the web as the last resort). Rows carry a
+// `kind`; app records never do, which is how the panel tells them apart.
+function searchExtras(query, options) {
+  var opts = options || {}
+  var out = { before: [], after: [] }
+  var q = String(query || "").trim()
+  if (!q) return out
+
+  var converted = convertUnits(q)
+  if (converted) {
+    out.before.push({ kind: "convert", name: converted.display, detail: converted.text, value: converted.plain, glyph: GLYPH_CONVERT })
+  } else {
+    var calc = calculatorResult(q)
+    if (calc) out.before.push({ kind: "calc", name: "= " + calc.display, detail: q.replace(/^=\s*/, ""), value: calc.display, glyph: GLYPH_CALC })
+  }
+
+  var files = matchRecentFiles(opts.recentFiles, q, opts.fileLimit || 3)
+  for (var i = 0; i < files.length; i++) {
+    out.after.push({ kind: "file", name: files[i].name, detail: files[i].dir, path: files[i].path, glyph: GLYPH_FILE })
+  }
+
+  var url = webSearchUrl(opts.webTemplate, q)
+  if (url) {
+    out.after.push({ kind: "web", name: "Search the web for “" + q + "”", detail: urlHost(url), url: url, glyph: GLYPH_WEB })
+  }
+  return out
+}
+
+function searchExtraHint(record) {
+  if (!record || !record.kind) return ""
+  if (record.kind === "calc" || record.kind === "convert") return "↵ copy"
+  if (record.kind === "web") return "↵ search"
+  return "↵ open"
 }

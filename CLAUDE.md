@@ -7,8 +7,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Nordstart — an [Omarchy](https://omarchy.org) shell plugin (a `bar-widget` kind) that adds a
 3×3-grid icon to the top bar. Clicking/hovering it opens a launcher panel with two halves:
 a 3×3 workspace grid (1–9) and a list of pinned apps with running-state dots. It also has an
-all-apps search/catalog view, an app-store view (install/update/uninstall), and a session-action
-footer (logout/reboot/poweroff).
+all-apps search/catalog view (with calculator, unit-conversion, recent-file and web rows), a
+window switcher, a workspace overview, a shortcut sheet, an app-store view
+(install/update/uninstall), and a session-action footer (logout/reboot/poweroff). A separate
+switch overlay flashes a map of the grid whenever the focused workspace changes.
 
 The plugin is loaded and run by `omarchy-shell` (Quickshell-based), not by anything in this repo.
 There is no build step — QML/JS files are read directly by the shell at runtime.
@@ -50,8 +52,10 @@ states in prose:
 3. **`setting()` keys must exist in `barWidget.defaults` *and* `barWidget.schema`,** with matching
    default values. This is the duplication warned about below, now enforced.
 4. **Every panel key is bound once and is reachable** — the keyspace is flat (no modifiers, see
-   the `Panel.qml` notes below), and a collision fails silently: the first matching branch wins
-   and the second key just does nothing.
+   the `Panel.qml` notes below), and a collision fails silently: the first matching entry wins
+   and the second key just does nothing. The letters live in `NordstartModel.js`'s `PANEL_KEYS`
+   and `COMPANIONS` tables; the rule reads both, plus any letter still compared inline in
+   `Panel.qml`'s key handlers.
 5. **The running shell must be newer than the installed plugin** — catches testing against a stale
    compilation after a `rescanPlugins`. Skips when the plugin isn't installed or no shell is running,
    so a fresh checkout stays green.
@@ -67,7 +71,10 @@ and lives outside this repo — treat those as an external API surface, not some
 - **`NordstartModel.js`** (`.pragma library`) — all pure logic: desktop-id alias resolution,
   friendly app-name lookup, workspace/toplevel presentation, pinned-app parsing/toggling
   (`shell.json`'s `pinnedApps` string), catalog building, cursor-movement math for keyboard
-  navigation, and companion (Nordtema / Nordsettings) labels plus install-command construction. It has no QML/Quickshell dependencies, which is exactly why it's unit-testable in
+  navigation, companion (Nordtema / Nordsettings) labels plus install-command construction, the
+  `PANEL_KEYS` table, grid/bar workspace stepping, and the search extras: a recursive-descent
+  calculator (never `eval` — the input is whatever was typed), static unit conversion, xbel
+  recent-file parsing, and web-search URL building. It has no QML/Quickshell dependencies, which is exactly why it's unit-testable in
   plain Node (see `tests/nordstart-model.test.js`, which loads it via `vm.runInContext` after
   stripping the `.pragma library` line since Node doesn't understand that QML directive).
   When changing behavior around naming, aliasing, pinning, or navigation, this is almost always
@@ -98,11 +105,45 @@ and lives outside this repo — treat those as an external API surface, not some
 - **`Panel.qml`** — the launcher popup UI and nearly all interactive state (focus section,
   cursor position, search query, session-confirm state, workspace preview). It imports
   `NordstartModel.js as Model` and calls into it for anything computable outside QML. Handles
-  keyboard input (digits, hjkl/arrows, `q`/`/` for search, `a` for all-apps, `s` for the store,
-  `p` for pin/unpin, `n` for a new instance, `w` for the window switcher, `m` to arm a
-  move-to-workspace, `0` for the scratchpad, `x` to uninstall, Tab/Shift+Tab to hop between bar
-  panels, Esc to back out/close), workspace switching via Hyprland IPC, and live workspace preview
-  capture.
+  keyboard input (digits, arrows, the letter actions in `Model.PANEL_KEYS`, `0` for the
+  scratchpad, `x` to uninstall, Tab/Shift+Tab to hop between bar panels, Esc to back out/close),
+  workspace switching via Hyprland IPC, live workspace preview capture, and drag-to-move of
+  window icons between workspace tiles.
+
+  **Two keyboard modes, one key table.** `keyboardMode` is `Search first` (default) or
+  `Shortcuts first`. Search-first makes the search field the `focusTarget`, so typing searches at
+  once; the field's own `Keys.onPressed` sees raw events, which is what makes `Ctrl+letter`
+  available there, and it runs every `PANEL_KEYS` action as Ctrl+letter. Shortcuts-first is the
+  original model: `keyCatcher` owns the keyboard and bare letters are actions. Both go through
+  `runPanelAction(Model.panelKeyAction(...))`, and the `?` sheet is generated from the same table
+  — add an action there, not as a new branch in a handler. In search-first, a digit typed into an
+  **empty** search still switches workspace (Super+N, 3), which is why maths and conversions start
+  with `=`. `typedIntoApps` records that the apps view appeared only because something was typed,
+  so deleting back to empty returns to the grid. Confirm dialogs and armed move-mode still take
+  `keyCatcher`; `restoreKeyboardFocus()` hands the keyboard back when they clear.
+
+  **`KeyboardPanel` focuses `focusTarget` in a deferred call after opening**, so a
+  `forceActiveFocus()` made while opening is overridden. That is why `focusTarget` is a binding
+  (`searchFirst || openFocusSearch`) rather than the panel focusing the field itself.
+
+  **IPC entry points** (`apps`, `windows`, `overview`, `store`, `help`, `search(query)`) go through
+  `showView` / `openInto`. `entryView` remembers what was asked for: Esc from that view closes the
+  panel instead of dropping to a grid the caller never asked for, and `BarWidget.openView` closes
+  when the same view is requested again, so one binding toggles.
+
+  **Search extras are rows with a `kind`** (`calc` / `convert` / `file` / `web`), concatenated
+  around the app records in `catalog` (`searchExtras.before` + `appCatalog` + `.after`). App
+  records never carry `kind`; every consumer of `catalog[appCursor]` (`currentApp`,
+  `togglePinnedAtCursor`, `launchCatalogApp`, the delegate) branches on it. Their actions go out
+  as argv (`wl-copy --`, `uwsm-app -- xdg-open`), because the value, path and URL all derive from
+  typed text. Recent files are parsed once per change of `recently-used.xbel` (a `FileView`),
+  never per keystroke.
+
+  **Drag-to-move** uses one shared `dragGhost` moved by the icon's `MouseArea.drag`, dropped on
+  tile `DropArea`s (`keys: ["nordstart-window"]`). The move reuses focus-then-move — the lua
+  mover's `window =` selector is still unverified — then refocuses the workspace the user was on
+  unless `moveFollowsWindow`. `onReleased` clears the shared drag state *before* `onClicked`, so
+  each icon keeps a local `dragged` flag to tell a drag from a click.
 
   Launching is split into three functions on purpose, because one `launchPinned` conflated them:
   `launchPinned` (go to a running app, cycling through its windows via `Model.nextToplevel`, else
@@ -131,19 +172,25 @@ and lives outside this repo — treat those as an external API surface, not some
   class 100 times. The index is only built while `opened && browsingApps`, so window focus changes
   do not re-walk the catalog when it is off screen.
 
-  `view` is four-valued (`workspaces` / `apps` / `windows` / `store`). `browsingApps` /
-  `browsingWindows` / `browsingStore` mean that view specifically; `overlayView` is defined as
-  `view !== "workspaces"`, so it covers any full-width view and a fifth one does not have to
-  remember to add itself. Workspace-only UI branches on `overlayView`. `browsingApps` stays
-  apps-specific where it gates the `toplevelIndex` build.
+  `view` is six-valued (`workspaces` / `apps` / `windows` / `store` / `overview` / `help`).
+  `browsingApps` / `browsingWindows` / `browsingStore` / `browsingOverview` / `browsingHelp` mean
+  that view specifically; `overlayView` is defined as `view !== "workspaces"`, so it covers any
+  full-width view and a new one does not have to remember to add itself. Workspace-only UI
+  branches on `overlayView`. `browsingApps` stays apps-specific where it gates the
+  `toplevelIndex` build. `typeToSearchView` (workspaces, overview, help) is where typing in
+  search-first mode means "search apps" rather than "filter this list". The overview is the one
+  view that sizes `mainPane` itself (thumbnails, capped at `Style.space(112)` tall so three rows
+  fit a 900px-tall screen); its `ScreencopyView`s are one-shot (`live: false`), since nine live
+  captures would redraw every window each frame.
 
-  **The panel has no modified keys.** `PanelKeyCatcher` hands the panel `event.text`, so Shift+1
+  **`keyCatcher` has no modified keys.** `PanelKeyCatcher` hands the panel `event.text`, so Shift+1
   arrives as `!` — or whatever that layout puts on the key — and never as a digit; even a raw
   handler sees `Qt.Key_Exclam`. It also consumes `h` `j` `k` `l` `x` `X`, Space, Return, Esc and
   Tab *before* `textKey`, so those can never be action keys. That is why "move a window to
   workspace N" is armed (`m`, then a digit) rather than bound to Shift+digit, and why `0` — which
   `handleDigit` never accepted — is free to mean the scratchpad. `tests/source-lint.test.js` rule
-  5 enforces the one-flat-namespace consequence.
+  4 enforces the one-flat-namespace consequence. (The search field is the exception: it sees raw
+  events, which is where search-first mode's Ctrl+letter comes from.)
 
   **Window MRU is frozen on view entry.** `focusHistoryID` only moves when `refreshToplevels()`
   runs, and that is async, so a live-bound sort reshuffles the list under the cursor a beat after
@@ -200,8 +247,18 @@ and lives outside this repo — treat those as an external API surface, not some
 - **`BarWidget.qml`** — replaces the stock workspace widget through `clonedFrom`, renders compact
   workspace-number/app-icon pills, and owns their hover window list / optional live preview. It
   also keeps the 3×3 launcher entry point, lazily loads `Panel.qml` via a `Loader`, wires up the
-  `IpcHandler` (`omarchy-shell shell toggle io.github.ekrist1.nordstart`, plus open/close/show/hide),
-  and preserves the bar's click-target/tooltip registration contract.
+  `IpcHandler` (`omarchy-shell shell toggle io.github.ekrist1.nordstart`, plus
+  open/close/show/hide, the per-view entry points, and `workspace(direction)` for
+  Ctrl+Alt+arrow-style bindings via `Model.gridNeighbor`), scrolls through the pills with a
+  `WheelHandler` (accumulating to 120 so a touchpad does not skip workspaces), and preserves the
+  bar's click-target/tooltip registration contract.
+
+  It also owns **`SwitchOverlay.qml`**, a layer-shell `PanelWindow` flashed from
+  `onFocusedWorkspaceIdChanged`. It has an empty input mask and `WlrKeyboardFocus.None`, so it can
+  never take a click or a key. It is not flashed during the first 1.5s after start (Hyprland
+  reports the real focused workspace a beat late, and that is not a switch), while the launcher
+  is open (the launcher already shows the grid), or on a bar whose screen is not the focused
+  monitor (one bar, and one overlay, per monitor).
 
   Four constraints on the hover preview, each of which shipped as a bug:
 
@@ -249,7 +306,10 @@ and lives outside this repo — treat those as an external API surface, not some
   `workspaceHoverPreview`, `workspaceIconStyle`, `showLauncherButton`, `showWorkspacePreview`, `workspaceCount`,
   `pinnedApps`, `appNames`, `appAliases`,
   `appStoreEnabled`, `appStoreSearchAur`, `launchWorkspace`, `pluginUpdateCheck`,
-  `workspaceNames`, `moveFollowsWindow`, `showScratchpad`). Note `barWidget.defaults` and `barWidget.schema[].defaultValue`
+  `workspaceNames`, `moveFollowsWindow`, `showScratchpad`, `keyboardMode`,
+  `workspaceSwitchOverlay`, `searchRecentFiles`, `webSearchUrl`). `workspaceIconStyle` is read by
+  both QML files: the bar pills and the switch overlay tint through `BarWidget`, the launcher's
+  tiles through `Panel`'s `TintedIcon`. Note `barWidget.defaults` and `barWidget.schema[].defaultValue`
   duplicate each other — a new setting has to be added to both. Keep this in
   sync with any new/renamed settings read via `setting(...)` in the QML files, since it's what
   drives the bar's settings panel UI and default values.

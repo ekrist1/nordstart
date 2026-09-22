@@ -76,6 +76,14 @@ BarWidget {
     return most
   }
   readonly property bool monochromeWorkspaceIcons: workspaceIconStyle.toLowerCase().indexOf("mono") >= 0
+  readonly property bool showSwitchOverlay: setting("workspaceSwitchOverlay", true) === true
+  readonly property var barScreen: root.QsWindow.window ? root.QsWindow.window.screen : null
+  // Nothing flashes until the shell has settled: Hyprland reports the real
+  // focused workspace a beat after start, and that is not a switch.
+  property bool switchOverlayArmed: false
+  property int lastFocusedWorkspaceId: 0
+  // Touchpads scroll in small steps; one workspace per notch's worth.
+  property real wheelAccumulated: 0
 
   implicitWidth: barLayout.implicitWidth
   implicitHeight: barLayout.implicitHeight
@@ -186,6 +194,72 @@ BarWidget {
     if (panelLoader.item) panelLoader.item.toggle()
   }
 
+  // IPC entry points into a specific view. Asking for the view that is
+  // already showing closes it, so one Hyprland binding toggles, the way
+  // Mission Control and Task View do.
+  function openView(view, query) {
+    closeWorkspacePreview()
+    var panel = panelLoader.item
+    if (!panel) return
+    if (!query && panel.opened && panel.view === view) {
+      panel.close()
+      return
+    }
+    panel.showView(view, query || "")
+  }
+
+  // For Ctrl/Super+arrow bindings: left/right walk 1..9 in a line, up/down
+  // jump a row of the 3x3 grid, next/prev wrap.
+  function stepWorkspace(direction) {
+    var target = Model.gridNeighbor(root.focusedWorkspaceId, direction, root.workspaceCount, 3)
+    if (target !== root.focusedWorkspaceId) root.focusWorkspace(target)
+  }
+
+  onFocusedWorkspaceIdChanged: {
+    var previous = root.lastFocusedWorkspaceId
+    root.lastFocusedWorkspaceId = root.focusedWorkspaceId
+    if (!root.switchOverlayArmed || !root.showSwitchOverlay || previous === root.focusedWorkspaceId) return
+    // The launcher already shows the grid; the overlay would sit on top of it.
+    if (root.opened) return
+    var id = root.focusedWorkspaceId
+    if (!(id >= 1 && id <= root.workspaceCount)) return
+    // One bar per monitor, one overlay each: only the monitor that switched.
+    var monitor = Hyprland.focusedMonitor
+    if (monitor && root.barScreen && monitor.name !== root.barScreen.name) return
+    switchOverlay.flash(id)
+  }
+
+  Component.onCompleted: root.lastFocusedWorkspaceId = root.focusedWorkspaceId
+
+  Timer {
+    interval: 1500
+    running: true
+    onTriggered: root.switchOverlayArmed = true
+  }
+
+  SwitchOverlay {
+    id: switchOverlay
+    host: root
+    screen: root.barScreen
+  }
+
+  // Scroll over the pills to walk them, like the Windows/GNOME taskbar. Down
+  // is forward, matching Omarchy's Super+scroll.
+  WheelHandler {
+    target: null
+    enabled: root.pillsVisible
+    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+    onWheel: function(event) {
+      var delta = event.angleDelta.y !== 0 ? event.angleDelta.y : event.angleDelta.x
+      root.wheelAccumulated += delta
+      if (Math.abs(root.wheelAccumulated) < 120) return
+      var step = root.wheelAccumulated < 0 ? 1 : -1
+      root.wheelAccumulated = 0
+      var target = Model.adjacentBarWorkspace(root.visibleWorkspaceIds, root.focusedWorkspaceId, step)
+      if (target > 0) root.focusWorkspace(target)
+    }
+  }
+
   function closeForPopoutSwitch() {
     closeWorkspacePreview()
     if (panelLoader.item) panelLoader.item.closeForPopoutSwitch()
@@ -224,6 +298,13 @@ BarWidget {
     function show(): void { root.open() }
     function hide(): void { root.close() }
     function toggle(): void { root.togglePanel() }
+    function apps(): void { root.openView("apps", "") }
+    function search(query: string): void { root.openView("apps", query) }
+    function windows(): void { root.openView("windows", "") }
+    function overview(): void { root.openView("overview", "") }
+    function store(): void { root.openView("store", "") }
+    function help(): void { root.openView("help", "") }
+    function workspace(direction: string): void { root.stepWorkspace(direction) }
   }
 
   component PillIcon: Item {

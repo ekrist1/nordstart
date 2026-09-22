@@ -12,12 +12,22 @@ The modal has two halves:
   app is already open. Click a running app to jump to its workspace, or a
   closed one to launch it on the first empty workspace.
 
-Behind those sit three full-width views: the **all-apps** list (`a`), the
-**window switcher** (`w`), and the **app store** (`s`), where you can install,
-update and uninstall software.
+Open it and start typing: the search finds apps, recently opened files, sums
+and unit conversions (`=2*21`, `=12 km to mi`), and falls back to a web
+search. Digits typed into an empty search still switch workspaces, so
+`Super+N`, `3` goes straight to workspace 3.
 
-Click a workspace, press `1`–`9`, or move with the arrow keys / `hjkl` and
-press Enter. Tab and Shift+Tab move to the next or previous bar panel.
+Behind those sit full-width views: the **all-apps** list (`Ctrl+A`), the
+**window switcher** (`Ctrl+W`), an **overview** of every workspace as a
+thumbnail (`Ctrl+O`), and the **app store** (`Ctrl+S`), where you can install,
+update and uninstall software. Press `?` for every shortcut.
+
+Prefer single-letter shortcuts? Set **Keyboard** to `Shortcuts first` and the
+actions become bare letters (`a`, `w`, `o`, `s`, ...), with `q` or `/` to
+search — the way Nordstart worked before.
+
+Click a workspace, press `1`–`9`, or move with the arrow keys and press Enter.
+Tab and Shift+Tab move to the next or previous bar panel.
 
 ## Disclaimer
 This plugin is made with Grok AI. The code is not guaranteed to be correct and may require manual review and testing. Use at your own risk.
@@ -87,8 +97,70 @@ You can also toggle it from a terminal:
 omarchy-shell shell toggle io.github.ekrist1.nordstart
 ```
 
+### Opening a view directly
+
+Each view has its own IPC call, so a binding can land straight in it. Calling
+the view that is already showing closes it, so one key toggles, the way
+Mission Control and Task View do. Esc from a view opened this way closes the
+launcher rather than dropping to the grid.
+
+```bash
+omarchy-shell io.github.ekrist1.nordstart overview   # every workspace as a thumbnail
+omarchy-shell io.github.ekrist1.nordstart windows    # window switcher
+omarchy-shell io.github.ekrist1.nordstart apps       # all apps
+omarchy-shell io.github.ekrist1.nordstart store
+omarchy-shell io.github.ekrist1.nordstart help       # the shortcut sheet
+omarchy-shell io.github.ekrist1.nordstart search "firefox"
+```
+
+### macOS / Windows-style workspace switching
+
+`workspace` steps through the 3×3 grid: `left`/`right` walk 1 → 9 in a line,
+`up`/`down` jump a row, `next`/`prev` wrap. With the switch overlay on (the
+default), every switch flashes a small map of the grid so you can see where
+you landed.
+
+```lua
+-- Ctrl+Alt+arrows: GNOME's long-standing workspace keys, and free in Omarchy.
+-- (Ctrl+Super+Left/Right, the Windows keys, move group focus in Omarchy, and
+-- plain Ctrl+arrows jump words in text fields.)
+o.bind("CTRL + ALT + LEFT",  "Workspace left",  "omarchy-shell io.github.ekrist1.nordstart workspace left")
+o.bind("CTRL + ALT + RIGHT", "Workspace right", "omarchy-shell io.github.ekrist1.nordstart workspace right")
+o.bind("CTRL + ALT + UP",    "Workspace up",    "omarchy-shell io.github.ekrist1.nordstart workspace up")
+o.bind("CTRL + ALT + DOWN",  "Workspace down",  "omarchy-shell io.github.ekrist1.nordstart workspace down")
+-- Mission Control / Task View
+o.bind("SUPER + GRAVE", "Workspace overview", "omarchy-shell io.github.ekrist1.nordstart overview")
+```
+
+On a laptop, the closest thing to the macOS gesture is Hyprland's own
+three-finger swipe, which Omarchy ships commented out in
+`~/.config/hypr/input.lua`. The overlay flashes for swipes too.
+
 ## Use
 
+- **Just type.** The launcher opens with the search focused (Keyboard:
+  `Search first`). The first letter swaps the grid for results; deleting back
+  to nothing brings the grid back. Results can include:
+  - **apps**, ranked by how much you use them;
+  - **a calculator** — `=2*21`, `=sqrt(2)`, `=(4+5)^2`; Enter copies the answer;
+  - **unit conversion** — `=12 km to mi`, `=100 f to c`, `=1 GiB to MB`
+    (length, mass, volume, data, time, speed, temperature; no currency, which
+    needs live rates); Enter copies it;
+  - **recent files** from GTK's recently-used list; Enter opens one;
+  - **a web search** as the last row.
+
+  Start maths with `=`: a digit typed into an empty search switches workspace.
+  Actions are `Ctrl`+letter while typing: `Ctrl+A` all apps, `Ctrl+W` windows,
+  `Ctrl+O` overview, `Ctrl+S` store, `Ctrl+M` move, `Ctrl+P` pin, `Ctrl+N` new
+  window, `Ctrl+T` theme, `Ctrl+C` Hyprland settings. `?` or F1 shows them all.
+- Scroll over the workspace pills to walk through them.
+- Each tile in the launcher's grid shows the icons of the windows on it. Click
+  an icon to go to that window; **drag it onto another tile** to move the
+  window there (you stay where you are, unless *Follow moved windows* is on).
+- Press `o` / `Ctrl+O` (or click **overview**) for the overview: every
+  workspace as a thumbnail with its window icons. Arrows or digits pick one,
+  Enter goes there, and dragging icons between tiles moves windows, as in
+  Mission Control.
 - Click a workspace pill to switch to it. Each occupied pill shows the primary
   app's icon; by default unused workspaces stay hidden so the bar remains
   compact. Hover a pill for its window list and click a row to focus that exact
@@ -112,7 +184,7 @@ omarchy-shell shell toggle io.github.ekrist1.nordstart
 - Running apps in the all-apps list carry a dot and the workspace they are on,
   and the selected row spells out what its keys will do — `↵ go to 2 · n new`
   for something already running, `↵ open · n new` for something that is not.
-- Press `q` or `/` to jump to search, or `a` to open the all-apps list.
+- In `Shortcuts first` mode, press `q` or `/` to jump to search, or `a` to open the all-apps list.
   Click **search apps...** or **all apps** for the same. Type to filter,
   Enter to launch, Esc to return to workspaces (Esc again closes the
   launcher). Press `p` (or click **pin** / **unpin**) to pin the selected
@@ -186,6 +258,10 @@ Tune the widget from the bar settings panel, or inline in
 {
   "id": "io.github.ekrist1.nordstart",
   "hoverOpen": true,
+  "keyboardMode": "Search first",
+  "workspaceSwitchOverlay": true,
+  "searchRecentFiles": true,
+  "webSearchUrl": "https://duckduckgo.com/?q=%s",
   "workspaceBarStyle": "Workspace pills",
   "workspaceBarVisibility": "First five and occupied",
   "workspaceHoverPreview": "Window list",
@@ -211,9 +287,18 @@ Tune the widget from the bar settings panel, or inline in
 grid-only entry. `workspaceBarVisibility` defaults to empty pills for 1–5 plus
 any occupied higher workspace; it can instead show only active/occupied or all
 configured workspaces. `workspaceIconStyle` switches between monochrome
-foreground-tinted icons and original app colors. `workspaceHoverPreview` accepts
+foreground-tinted icons and original app colors, on the bar pills, the
+launcher's workspace tiles and overview, and the switch overlay alike. `workspaceHoverPreview` accepts
 `Window list`, `Live preview`, or `Off`; `showLauncherButton` controls the 3×3
 button when pills are enabled.
+
+`keyboardMode` is `Search first` (the default: type to search, actions on
+Ctrl+letter) or `Shortcuts first` (single-letter actions, `q` or `/` to search).
+
+`workspaceSwitchOverlay` flashes a small map of the grid whenever the
+workspace changes. `searchRecentFiles` adds recently opened files to the
+search. `webSearchUrl` is the last search result's destination, with `%s` for
+the query; leave it empty to drop the row. Only `http(s)` addresses are used.
 
 `launchWorkspace` decides where an app opens when you start it: `Current
 workspace` (the default) leaves you where you are, `First empty workspace`

@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Effects
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
@@ -51,6 +52,29 @@ Panel {
   property string sessionConfirm: ""
   property string companionConfirm: ""
   property bool swallowSearchChar: false
+  // Search-first mode: the search field owns the keyboard from the moment the
+  // panel opens, so typing searches immediately (Start menu / Omarchy menu
+  // style) and the single-letter actions move to Ctrl+letter.
+  readonly property bool searchFirst: Model.parseKeyboardMode(setting("keyboardMode", "Search first")) === "search"
+  // True while the apps view is showing only because something was typed in
+  // search-first mode, so deleting back to an empty query returns to the grid.
+  property bool typedIntoApps: false
+  // The view an IPC call opened the panel into. Esc from there closes, rather
+  // than landing on a grid the caller never asked for.
+  property string entryView: "workspaces"
+  // KeyboardPanel focuses `focusTarget` in a deferred call after it opens, so
+  // an IPC entry into a searchable view has to name the field there -- a
+  // forceActiveFocus of our own would run first and be overridden.
+  property bool openFocusSearch: false
+  readonly property bool monochromeIcons: String(setting("workspaceIconStyle", "Monochrome")).toLowerCase().indexOf("mono") >= 0
+  readonly property string webSearchTemplate: String(setting("webSearchUrl", "https://duckduckgo.com/?q=%s"))
+  readonly property bool searchRecentFiles: setting("searchRecentFiles", true) === true
+  property var recentFiles: []
+  // Drag an app icon from one workspace tile onto another to move the window.
+  property string dragAddress: ""
+  property int dragSourceWorkspace: 0
+  property bool windowDragActive: false
+  property string dragIcon: ""
   // appId -> address of the window we last sent the user to, so repeated
   // activation walks through an app's windows instead of re-focusing one.
   property var lastFocusedAddress: ({})
@@ -97,7 +121,16 @@ Panel {
     if (!lib || typeof lib.sortedEntries !== "function") return 0
     return Model.catalogRecords(lib.sortedEntries(""), root.appNames).length
   }
-  readonly property var catalog: {
+  // Calculator, unit-conversion, recent-file and web rows, around the apps.
+  // Only built while the list is showing, like the running-state index.
+  readonly property var searchExtras: (root.opened && root.browsingApps)
+    ? Model.searchExtras(root.searchQuery, {
+        recentFiles: root.searchRecentFiles ? root.recentFiles : [],
+        webTemplate: root.webSearchTemplate
+      })
+    : ({ before: [], after: [] })
+  readonly property var catalog: root.searchExtras.before.concat(root.appCatalog).concat(root.searchExtras.after)
+  readonly property var appCatalog: {
     var lib = root.appLibrary
     var _ = DesktopEntries.applications.values
     var __ = Hyprland.workspaces.values
@@ -146,6 +179,12 @@ Panel {
   readonly property bool browsingApps: root.view === "apps"
   readonly property bool browsingStore: root.view === "store"
   readonly property bool browsingWindows: root.view === "windows"
+  readonly property bool browsingOverview: root.view === "overview"
+  readonly property bool browsingHelp: root.view === "help"
+  // Views where typing a letter in search-first mode means "search apps" —
+  // the ones with no list of their own to filter.
+  readonly property string escHint: root.view === root.entryView ? "esc \u2192 close" : "esc \u2192 workspaces"
+  readonly property bool typeToSearchView: root.view === "workspaces" || root.browsingOverview || root.browsingHelp
   // Every full-width view hides the workspace grid and the workspace-only
   // footer. Defined as the complement of the grid rather than a union of named
   // views, so a fifth view does not have to remember to add itself here.
@@ -216,7 +255,10 @@ Panel {
   }
   readonly property bool previewLive: root.opened && root.showWorkspacePreview && !root.overlayView && root.previewCaptureSource !== null
 
-  function open() {
+  // `view` / `query` are for the IPC entry points (omarchy-shell
+  // io.github.ekrist1.nordstart apps|windows|overview|store|search|help), so a
+  // Hyprland binding can land straight in a view instead of on the grid.
+  function open(view, query) {
     Hyprland.refreshWorkspaces()
     Hyprland.refreshToplevels()
     root.focusSection = "workspaces"
@@ -229,10 +271,40 @@ Panel {
     if (root.appLibrary && typeof root.appLibrary.refreshIcons === "function")
       root.appLibrary.refreshIcons()
     if (root.storeEnabled) root.refreshStore()
+    root.openInto(view || "workspaces", query || "")
     root.controller.show()
     Qt.callLater(function() {
       if (root.opened) setCenterHoverRevealSuppressed(true)
     })
+  }
+
+  function openInto(view, query) {
+    var name = String(view || "workspaces")
+    if (name === "store" && !root.storeEnabled) name = "workspaces"
+    if (["workspaces", "apps", "windows", "overview", "store", "help"].indexOf(name) < 0) name = "workspaces"
+    root.entryView = name
+    root.openFocusSearch = name === "apps" || name === "windows" || name === "store"
+    if (name === "workspaces") return
+    if (name === "windows") root.enterWindows(true)
+    else if (name === "store") root.enterStore(true)
+    else root.enterView(name, name === "apps")
+    if (query) {
+      // Straight into the field: swallowSearchChar is for a typed trigger key,
+      // and there is none here.
+      root.swallowSearchChar = false
+      searchInput.text = String(query)
+    }
+  }
+
+  // Already open: re-target instead of toggling closed.
+  function showView(view, query) {
+    if (!root.opened) {
+      root.open(view, query)
+      return
+    }
+    root.resetToWorkspaces()
+    root.openInto(view || "workspaces", query || "")
+    root.restoreKeyboardFocus()
   }
 
   function close() {
@@ -468,7 +540,7 @@ Panel {
     if (root.browsingWindows) return null
     if (root.browsingApps) {
       var entry = root.catalog[root.appCursor]
-      return entry ? { id: entry.id, name: entry.name } : null
+      return entry && !entry.kind ? { id: entry.id, name: entry.name } : null
     }
     if (root.focusSection === "pinned" && root.focusPinnedIndex >= 0 && root.focusPinnedIndex < root.pinned.length)
       return root.pinned[root.focusPinnedIndex]
@@ -477,6 +549,91 @@ Panel {
 
   function tabDirectionFromEvent(event) {
     return (event.modifiers & Qt.ShiftModifier) || event.key === Qt.Key_Backtab ? -1 : 1
+  }
+
+  // Where the keyboard lives when nothing modal is up. Confirm dialogs and
+  // armed move-mode take keyCatcher (they read digits and arrows); once they
+  // clear, search-first mode hands the keyboard back to the field.
+  function restoreKeyboardFocus() {
+    if (!root.opened) return
+    if (root.confirmingAny || root.movePending !== "") {
+      keyCatcher.forceActiveFocus()
+      return
+    }
+    if (root.searchFirst) searchInput.forceActiveFocus()
+    else if (!root.overlayView || !searchInput.activeFocus) keyCatcher.forceActiveFocus()
+  }
+
+  onConfirmingAnyChanged: if (!root.confirmingAny) Qt.callLater(root.restoreKeyboardFocus)
+  onMovePendingChanged: if (root.movePending === "") Qt.callLater(root.restoreKeyboardFocus)
+
+  // Every letter action, from either mode: shortcuts-first reaches this with a
+  // bare letter, search-first with Ctrl+letter. Returns whether the key did
+  // something, so the caller knows whether to accept the event.
+  function runPanelAction(action) {
+    if (!action || root.confirmingAny) return false
+    if (action.indexOf("companion:") === 0) {
+      root.openCompanion(action.slice("companion:".length))
+      return true
+    }
+    switch (action) {
+    case "search":
+      // Search within whichever list is already open.
+      root.enterView(root.typeToSearchView ? "apps" : root.view, true)
+      return true
+    case "apps":
+      root.enterApps(false)
+      return true
+    case "windows":
+      root.enterWindows(false)
+      return true
+    case "overview":
+      root.enterView(root.browsingOverview ? "workspaces" : "overview", false)
+      return true
+    case "help":
+      root.enterView(root.browsingHelp ? "workspaces" : "help", false)
+      return true
+    case "move":
+      root.requestMove()
+      return true
+    case "store":
+      if (root.browsingApps || root.browsingWindows) return false
+      root.enterStore(false)
+      return true
+    case "pin":
+      if (!root.browsingApps) return false
+      root.togglePinnedAtCursor()
+      return true
+    case "refresh":
+      if (!root.browsingStore) return false
+      root.checkPluginUpdates()
+      return true
+    case "new":
+      // Not in the windows view: a window gives a class, not a desktop id,
+      // so there is nothing safe to spawn a second copy of.
+      if (root.browsingStore || root.browsingWindows) return false
+      root.launchNewInstance(root.currentApp())
+      return true
+    }
+    return false
+  }
+
+  // Qt.Key_A..Qt.Key_Z are the ASCII capitals, so the letter is the code.
+  function letterForKey(key) {
+    return key >= Qt.Key_A && key <= Qt.Key_Z ? String.fromCharCode(key).toLowerCase() : ""
+  }
+
+  function workspaceWindowIcons(id, max) {
+    var _ = Hyprland.workspaces.values
+    var __ = Hyprland.activeToplevel
+    return Model.workspaceWindowIcons(root.lookupWorkspace(id), DesktopEntries, root.appAliases, max)
+  }
+
+  function workspaceCaptureSource(id) {
+    var ws = root.lookupWorkspace(id)
+    var _ = ws && ws.toplevels ? ws.toplevels.values : null
+    var top = Model.primaryToplevel(ws)
+    return top && top.wayland ? top.wayland : null
   }
 
   // Whichever confirm dialog is open wins the key. Every key entry point
@@ -602,6 +759,14 @@ Panel {
       root.activateWindowRow()
       return
     }
+    if (root.browsingHelp) {
+      root.leaveOverlay()
+      return
+    }
+    if (root.browsingOverview) {
+      root.activateWorkspace(root.focusWorkspaceId)
+      return
+    }
     if (root.focusSection === "scratchpad") {
       root.toggleScratchpad()
       return
@@ -632,6 +797,12 @@ Panel {
       root.windowCursor = Model.moveAppCursor(root.windowCursor, dy !== 0 ? dy : dx, root.windowList.length)
       return
     }
+    if (root.browsingHelp) return
+    if (root.browsingOverview) {
+      var dir = dx < 0 ? "left" : dx > 0 ? "right" : dy < 0 ? "up" : "down"
+      root.focusWorkspaceId = Model.gridNeighbor(root.focusWorkspaceId, dir, root.workspaceCount, root.workspaceColumns)
+      return
+    }
     root.cursorActive = true
     var next = Model.moveCursor(
       root.focusSection,
@@ -660,7 +831,8 @@ Panel {
       if (target >= 1 && target <= root.workspaceCount) root.moveWindowTo(String(target))
       return
     }
-    if (root.overlayView) return
+    // The overview is a map of the same workspaces, so digits still go there.
+    if (root.overlayView && !root.browsingOverview) return
     var n = parseInt(text, 10)
     if (!(n >= 1 && n <= root.workspaceCount)) return
     root.cursorActive = true
@@ -729,7 +901,7 @@ Panel {
       if (row) root.armMove(row.address)
       return
     }
-    if (root.overlayView) return
+    if (root.overlayView && !root.browsingOverview) return
     root.armMove("focused")
   }
 
@@ -746,6 +918,7 @@ Panel {
 
   function enterView(name, focusSearch) {
     if (focusSearch !== false) focusSearch = true
+    root.typedIntoApps = false
     root.sessionConfirm = ""
     root.companionConfirm = ""
     root.storeConfirmRow = null
@@ -754,6 +927,13 @@ Panel {
     if (root.appCursor >= root.catalog.length) root.appCursor = 0
     if (root.windowCursor >= root.windowList.length) root.windowCursor = 0
     root.storeCursor = Store.storeClampCursor(root.storeRows, root.storeCursor)
+    // Search-first: the field keeps the keyboard in every view, and nothing
+    // typed a trigger letter into it, so there is nothing to swallow.
+    if (root.searchFirst) {
+      root.swallowSearchChar = false
+      if (!searchInput.activeFocus) Qt.callLater(function() { if (root.opened) searchInput.forceActiveFocus() })
+      return
+    }
     if (!focusSearch) {
       root.swallowSearchChar = false
       keyCatcher.forceActiveFocus()
@@ -773,6 +953,9 @@ Panel {
   // open, with searchQuery already reset to "" behind it.
   function resetToWorkspaces() {
     root.view = "workspaces"
+    root.typedIntoApps = false
+    root.windowDragActive = false
+    root.dragAddress = ""
     root.searchQuery = ""
     root.appCursor = 0
     root.windowCursor = 0
@@ -787,13 +970,18 @@ Panel {
 
   function leaveOverlay() {
     root.resetToWorkspaces()
-    keyCatcher.forceActiveFocus()
+    root.restoreKeyboardFocus()
   }
 
   function handleEscape() {
     if (root.sessionDialogKey(Qt.Key_Escape)) return
     if (root.movePending !== "") {
       root.movePending = ""
+      return
+    }
+    // Opened straight into this view (IPC): Esc means "done", not "grid".
+    if (root.overlayView && root.view === root.entryView) {
+      root.close()
       return
     }
     if (root.overlayView) {
@@ -821,13 +1009,76 @@ Panel {
 
   function togglePinnedAtCursor() {
     if (!root.browsingApps) return
-    root.togglePinnedApp(root.catalog[root.appCursor])
+    var row = root.catalog[root.appCursor]
+    if (row && !row.kind) root.togglePinnedApp(row)
   }
 
   function launchCatalogApp(index) {
     var app = root.catalog[index]
     if (!app) return
+    if (app.kind) {
+      root.runSearchExtra(app)
+      return
+    }
     root.launchPinned({ id: app.id, name: app.name })
+  }
+
+  // Everything here goes out as argv: the value, path and URL all derive from
+  // what was typed, so no shell may re-parse them. `--` stops wl-copy reading
+  // a negative result as an option.
+  function runSearchExtra(row) {
+    if (!row || !row.kind) return
+    if (row.kind === "calc" || row.kind === "convert") {
+      Util.execArgv(["wl-copy", "--", String(row.value)])
+      Util.execArgv(["notify-send", "-t", "2000", "Copied to clipboard", String(row.value)])
+    } else if (row.kind === "file" && row.path) {
+      Util.execArgv(["uwsm-app", "--", "xdg-open", String(row.path)])
+    } else if (row.kind === "web" && row.url) {
+      Util.execArgv(["uwsm-app", "--", "xdg-open", String(row.url)])
+    } else {
+      return
+    }
+    root.close()
+  }
+
+  // ------------------------------------------------------- drag to move
+  //
+  // One shared ghost follows the pointer (dragGhost, below); each workspace
+  // tile's DropArea takes it. The window is moved with the same focus-then-move
+  // dispatch as `m`, because whether the lua mover accepts a `window =`
+  // selector is unverified -- then focus returns to where the user was, so a
+  // drag between two other workspaces does not strand them on the source.
+
+  function beginWindowDrag(item, icon, sourceWorkspace, sourceItem) {
+    if (!item || !item.address || !sourceItem) return
+    var point = sourceItem.mapToItem(dragGhost.parent, 0, 0)
+    dragGhost.x = point.x
+    dragGhost.y = point.y
+    root.dragAddress = String(item.address)
+    root.dragIcon = String(icon || "")
+    root.dragSourceWorkspace = sourceWorkspace
+  }
+
+  function endWindowDrag() {
+    if (root.windowDragActive) dragGhost.Drag.drop()
+    root.windowDragActive = false
+    root.dragAddress = ""
+    root.dragIcon = ""
+    root.dragSourceWorkspace = 0
+  }
+
+  function dropWindowOn(workspaceId) {
+    var address = root.dragAddress
+    var target = Math.trunc(Number(workspaceId))
+    if (!address || !(target >= 1 && target <= root.workspaceCount)) return
+    if (target === root.dragSourceWorkspace) return
+    var home = Hyprland.focusedWorkspace ? Hyprland.focusedWorkspace.id : 0
+    root.focusWindowAddress(address)
+    root.dispatchMoveWindow(String(target), false)
+    if (root.moveFollowsWindow) root.dispatchWorkspace(target)
+    else if (home > 0) root.dispatchWorkspace(home)
+    Hyprland.refreshWorkspaces()
+    Hyprland.refreshToplevels()
   }
 
   // ------------------------------------------------------------- app store
@@ -1158,6 +1409,21 @@ Panel {
     onFileChanged: reload()
   }
 
+  // GTK's shared recent-files list. Parsed on change, not per keystroke; the
+  // search then scans at most 200 records. Blocking load is fine: it is local
+  // and small, and it keeps `recentFiles` complete before the first search.
+  FileView {
+    id: recentFilesFile
+    path: root.searchRecentFiles
+      ? (Quickshell.env("XDG_DATA_HOME") || (Quickshell.env("HOME") + "/.local/share")) + "/recently-used.xbel"
+      : ""
+    watchChanges: root.searchRecentFiles
+    printErrors: false
+    onLoaded: root.recentFiles = Model.parseRecentFiles(text(), Quickshell.env("HOME"), 200)
+    onLoadFailed: root.recentFiles = []
+    onFileChanged: reload()
+  }
+
   KeyboardPanel {
     id: panel
     anchorItem: root.anchorItem
@@ -1165,7 +1431,7 @@ Panel {
     bar: root.bar
     open: root.opened
     centerOnBar: true
-    focusTarget: keyCatcher
+    focusTarget: (root.searchFirst || root.openFocusSearch) ? searchInput : keyCatcher
     contentWidth: panel.fittedContentWidth(Style.space(root.showWorkspacePreview ? 820 : 720))
     contentHeight: panel.fittedContentHeight(bodyColumn.implicitHeight)
 
@@ -1183,9 +1449,10 @@ Panel {
       // PanelKeyCatcher already maps x/X to deleteRequested; it was simply
       // never connected before.
       onDeleteRequested: root.requestStoreUninstall()
+      // The letters live in Model.PANEL_KEYS, shared with search-first mode's
+      // Ctrl+letter and the `?` sheet; tests/source-lint.test.js checks it.
       onTextKey: function(t) {
         if (root.confirmingAny) return
-        var key = String(t || "").toLowerCase()
         // Armed move-mode owns the keyboard: digits land the window, anything
         // else backs out rather than doing two things at once.
         if (root.movePending !== "") {
@@ -1193,51 +1460,15 @@ Panel {
           root.movePending = ""
           return
         }
-        if (key === "q" || key === "/") {
-          // Search within whichever full-width view is already open.
-          root.enterView(root.overlayView ? root.view : "apps", true)
-          return
-        }
-        if (key === "a") {
-          root.enterApps(false)
-          return
-        }
-        if (key === "w") {
-          root.enterWindows(false)
-          return
-        }
-        if (key === "m") {
-          root.requestMove()
-          return
-        }
-        if (key === "0" && !root.overlayView && root.scratchpadEnabled) {
+        if (t === "0" && !root.overlayView && root.scratchpadEnabled) {
           root.toggleScratchpad()
           return
         }
-        if (key === "s" && !root.browsingApps && !root.browsingWindows) {
-          root.enterStore(false)
+        if (t >= "1" && t <= "9") {
+          root.handleDigit(t)
           return
         }
-        if (key === "p" && root.browsingApps) {
-          root.togglePinnedAtCursor()
-          return
-        }
-        if (key === "r" && root.browsingStore) {
-          root.checkPluginUpdates()
-          return
-        }
-        // Not in the windows view: a window gives a class, not a desktop id,
-        // so there is nothing safe to spawn a second copy of.
-        if (key === "n" && !root.browsingStore && !root.browsingWindows) {
-          root.launchNewInstance(root.currentApp())
-          return
-        }
-        var companionId = Model.companionForKey(key)
-        if (companionId) {
-          root.openCompanion(companionId)
-          return
-        }
-        if (t >= "1" && t <= "9") root.handleDigit(t)
+        root.runPanelAction(Model.panelKeyAction(t, false))
       }
 
       Column {
@@ -1249,7 +1480,11 @@ Panel {
         Item {
           id: mainPane
           width: parent.width
-          height: Math.max(root.paneMinHeight, workspaceBody.implicitHeight)
+          // The overview is the one view taller than the grid: it is built
+          // around thumbnails, so it sizes itself rather than fitting the pane.
+          height: root.browsingOverview
+            ? overviewBody.implicitHeight
+            : Math.max(root.paneMinHeight, workspaceBody.implicitHeight, root.browsingHelp ? helpBody.implicitHeight : 0)
 
           Column {
             id: workspaceBody
@@ -1311,12 +1546,25 @@ Panel {
                   Rectangle {
                     anchors.fill: parent
                     radius: Style.cornerRadius
-                    color: workspaceRow.selected || workspaceMouse.containsMouse
+                    color: workspaceRow.selected || workspaceMouse.containsMouse || workspaceDrop.containsDrag
                       ? Style.hoverFillFor(root.contentForeground, Color.accent)
                       : "transparent"
+                    border.width: workspaceDrop.containsDrag ? Math.max(1, Style.space(1)) : 0
+                    border.color: Color.accent
+                  }
+
+                  DropArea {
+                    id: workspaceDrop
+                    anchors.fill: parent
+                    keys: ["nordstart-window"]
+                    onDropped: root.dropWindowOn(workspaceRow.workspaceId)
                   }
 
                   Row {
+                    // Above workspaceMouse, so the icon strip gets its own
+                    // clicks and drags; the rest of the row has no MouseArea
+                    // and still falls through to the tile.
+                    z: 1
                     anchors.verticalCenter: parent.verticalCenter
                     anchors.left: parent.left
                     anchors.right: parent.right
@@ -1346,6 +1594,7 @@ Panel {
                     Column {
                       id: labelColumn
                       width: parent.width - root.badgeSize - parent.spacing
+                        - (tileIcons.visible ? tileIcons.width + parent.spacing : 0)
                       spacing: Style.space(1)
 
                       Row {
@@ -1384,6 +1633,14 @@ Panel {
                         font.pixelSize: Style.font.bodySmall
                         elide: Text.ElideRight
                       }
+                    }
+
+                    WindowIconStrip {
+                      id: tileIcons
+                      visible: workspaceRow.occupied
+                      anchors.verticalCenter: parent.verticalCenter
+                      workspaceId: workspaceRow.workspaceId
+                      maxIcons: 3
                     }
                   }
 
@@ -1682,7 +1939,7 @@ Panel {
                 }
                 Text {
                   id: escHint
-                  text: "esc → workspaces"
+                  text: root.escHint
                   color: root.dimForeground
                   font.family: root.contentFontFamily
                   font.pixelSize: Style.font.bodySmall
@@ -1711,6 +1968,7 @@ Panel {
                   required property var modelData
                   required property int index
                   readonly property bool selected: root.appCursor === index
+                  readonly property bool isExtra: !!modelData.kind
 
                   width: appsList.width
                   height: Style.space(32)
@@ -1735,21 +1993,51 @@ Panel {
                     // PNG icons upscaled and blurry on HiDPI displays.
                     sourceSize.width: width * Screen.devicePixelRatio
                     sourceSize.height: height * Screen.devicePixelRatio
-                    source: root.appLibrary ? root.appLibrary.iconSource(appRow.modelData.icon) : ""
+                    source: root.appLibrary && !appRow.isExtra ? root.appLibrary.iconSource(appRow.modelData.icon) : ""
+                    visible: !appRow.isExtra
                     asynchronous: true
                   }
 
+                  // Calculator, file and web rows have a glyph, not an app icon.
                   Text {
+                    anchors.centerIn: appIcon
+                    visible: appRow.isExtra
+                    text: appRow.modelData.glyph || ""
+                    color: Color.accent
+                    font.family: Style.bar.iconFont
+                    font.pixelSize: Style.font.icon
+                  }
+
+                  Row {
+                    id: appNameRow
                     anchors.verticalCenter: parent.verticalCenter
                     anchors.left: appIcon.right
                     anchors.right: appTrailing.left
                     anchors.leftMargin: Style.space(8)
                     anchors.rightMargin: Style.space(8)
-                    text: appRow.modelData.name
-                    color: root.contentForeground
-                    font.family: root.contentFontFamily
-                    font.pixelSize: Style.font.subtitle
-                    elide: Text.ElideRight
+                    spacing: Style.space(8)
+                    clip: true
+
+                    Text {
+                      id: appNameText
+                      width: Math.min(implicitWidth, appNameRow.width)
+                      text: appRow.modelData.name
+                      color: root.contentForeground
+                      font.family: root.contentFontFamily
+                      font.pixelSize: Style.font.subtitle
+                      elide: Text.ElideRight
+                    }
+
+                    Text {
+                      visible: appRow.isExtra && !!appRow.modelData.detail
+                      width: Math.max(0, appNameRow.width - appNameText.width - appNameRow.spacing)
+                      anchors.verticalCenter: parent.verticalCenter
+                      text: appRow.modelData.detail || ""
+                      color: root.dimForeground
+                      font.family: root.contentFontFamily
+                      font.pixelSize: Style.font.bodySmall
+                      elide: Text.ElideMiddle
+                    }
                   }
 
                   // Right-hand cluster. A Row skips its invisible children, so
@@ -1764,7 +2052,7 @@ Panel {
                     spacing: Style.space(10)
 
                     Text {
-                      visible: appRow.modelData.running
+                      visible: appRow.modelData.running === true
                       text: appRow.modelData.workspaceId > 0
                         ? "\u25cf " + appRow.modelData.workspaceId
                         : "\u25cf"
@@ -1785,7 +2073,7 @@ Panel {
 
                     Text {
                       id: pinLabel
-                      visible: appRow.modelData.pinned || appRow.selected || appMouse.containsMouse
+                      visible: !appRow.isExtra && (appRow.modelData.pinned || appRow.selected || appMouse.containsMouse)
                       text: appRow.modelData.pinned ? "unpin" : "pin"
                       color: pinMouse.containsMouse ? root.contentForeground : root.dimForeground
                       font.family: root.contentFontFamily
@@ -1849,7 +2137,7 @@ Panel {
                 }
                 Text {
                   id: windowsEscHint
-                  text: "esc → workspaces"
+                  text: root.escHint
                   color: root.dimForeground
                   font.family: root.contentFontFamily
                   font.pixelSize: Style.font.bodySmall
@@ -2010,6 +2298,261 @@ Panel {
             }
 
             Column {
+              id: overviewBody
+              visible: root.browsingOverview
+              width: parent.width
+              spacing: Style.space(10)
+
+              Row {
+                width: parent.width
+                Text {
+                  width: parent.width - overviewEscHint.implicitWidth
+                  text: "Overview"
+                  color: root.contentForeground
+                  font.family: root.contentFontFamily
+                  font.pixelSize: Style.font.title
+                }
+                Text {
+                  id: overviewEscHint
+                  text: "drag an icon to move a window \u00b7 " + root.escHint
+                  color: root.dimForeground
+                  font.family: root.contentFontFamily
+                  font.pixelSize: Style.font.bodySmall
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+              }
+
+              Grid {
+                id: overviewGrid
+                width: parent.width
+                columns: root.workspaceColumns
+                columnSpacing: Style.space(12)
+                rowSpacing: Style.space(12)
+                readonly property int tileWidth: Math.floor((width - columnSpacing * (columns - 1)) / columns)
+
+                Repeater {
+                  // Only instantiated while showing: each tile owns a capture.
+                  model: root.browsingOverview ? root.workspaceIds : []
+
+                  Item {
+                    id: overviewTile
+                    required property int modelData
+                    readonly property int workspaceId: modelData
+                    readonly property var info: root.workspaceInfo(workspaceId)
+                    readonly property bool occupied: root.workspaceIsOccupied(workspaceId)
+                    readonly property bool focused: root.workspaceIsFocused(workspaceId)
+                    readonly property bool selected: root.focusWorkspaceId === workspaceId
+
+                    width: overviewGrid.tileWidth
+                    height: overviewThumb.height + Style.space(44)
+
+                    Rectangle {
+                      anchors.fill: parent
+                      radius: Style.cornerRadius
+                      color: overviewTile.selected || overviewMouse.containsMouse || overviewDrop.containsDrag
+                        ? Style.hoverFillFor(root.contentForeground, Color.accent)
+                        : Qt.rgba(root.contentForeground.r, root.contentForeground.g, root.contentForeground.b, 0.04)
+                      border.width: overviewTile.selected || overviewDrop.containsDrag ? Math.max(1, Style.space(2)) : 0
+                      border.color: Color.accent
+                    }
+
+                    Item {
+                      id: overviewThumb
+                      x: Style.space(6)
+                      y: Style.space(6)
+                      width: parent.width - Style.space(12)
+                      // 16:9 until three rows of it would push the panel past
+                      // a laptop screen; the capture letterboxes inside.
+                      height: Math.min(Math.round(width * 9 / 16), Style.space(112))
+                      clip: true
+
+                      Rectangle {
+                        anchors.fill: parent
+                        radius: Style.cornerRadius
+                        color: Qt.rgba(root.contentForeground.r, root.contentForeground.g, root.contentForeground.b, 0.06)
+                      }
+
+                      // One frame, not live: nine live captures would redraw
+                      // every window on every frame for a glance.
+                      ScreencopyView {
+                        id: overviewCapture
+                        anchors.centerIn: parent
+                        captureSource: overviewTile.occupied ? root.workspaceCaptureSource(overviewTile.workspaceId) : null
+                        live: false
+                        paintCursor: false
+                        constraintSize.width: parent.width - Style.space(4)
+                        constraintSize.height: parent.height - Style.space(4)
+                        visible: hasContent
+                      }
+
+                      Text {
+                        visible: !overviewCapture.hasContent
+                        anchors.centerIn: parent
+                        text: overviewTile.occupied ? "" : "empty"
+                        color: root.dimForeground
+                        font.family: root.contentFontFamily
+                        font.pixelSize: Style.font.subtitle
+                      }
+                    }
+
+                    MouseArea {
+                      id: overviewMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onEntered: root.focusWorkspaceId = overviewTile.workspaceId
+                      onClicked: function(mouse) {
+                        if (mouse.modifiers & Qt.ShiftModifier) {
+                          root.armMove("focused")
+                          root.moveWindowTo(String(overviewTile.workspaceId))
+                          return
+                        }
+                        root.activateWorkspace(overviewTile.workspaceId)
+                      }
+                    }
+
+                    DropArea {
+                      id: overviewDrop
+                      anchors.fill: parent
+                      keys: ["nordstart-window"]
+                      onDropped: root.dropWindowOn(overviewTile.workspaceId)
+                    }
+
+                    Row {
+                      z: 1
+                      anchors.left: parent.left
+                      anchors.right: parent.right
+                      anchors.bottom: parent.bottom
+                      anchors.leftMargin: Style.space(8)
+                      anchors.rightMargin: Style.space(8)
+                      anchors.bottomMargin: Style.space(9)
+                      spacing: Style.space(8)
+
+                      Rectangle {
+                        width: root.badgeSize
+                        height: root.badgeSize
+                        radius: Math.max(2, Style.space(3))
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: overviewTile.focused
+                          ? Color.accent
+                          : (overviewTile.occupied
+                              ? root.contentForeground
+                              : Qt.rgba(root.contentForeground.r, root.contentForeground.g, root.contentForeground.b, 0.55))
+
+                        Text {
+                          anchors.centerIn: parent
+                          text: String(overviewTile.workspaceId)
+                          color: root.badgeForeground
+                          font.family: root.contentFontFamily
+                          font.pixelSize: Style.font.bodySmall
+                          font.bold: true
+                        }
+                      }
+
+                      Text {
+                        width: parent.width - root.badgeSize - overviewIcons.width - parent.spacing * 2
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: {
+                          var info = overviewTile.info
+                          var ws = info && info.workspaceName ? String(info.workspaceName) : ""
+                          if (!overviewTile.occupied) return ws
+                          var name = info && info.name ? String(info.name) : ""
+                          return ws && ws !== name ? name + " \u00b7 " + ws : name
+                        }
+                        color: overviewTile.occupied ? root.contentForeground : root.dimForeground
+                        font.family: root.contentFontFamily
+                        font.pixelSize: Style.font.body
+                        elide: Text.ElideRight
+                      }
+
+                      WindowIconStrip {
+                        id: overviewIcons
+                        anchors.verticalCenter: parent.verticalCenter
+                        workspaceId: overviewTile.workspaceId
+                        iconSize: Style.space(18)
+                        maxIcons: 4
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            Column {
+              id: helpBody
+              visible: root.browsingHelp
+              width: parent.width
+              spacing: Style.space(12)
+
+              Row {
+                width: parent.width
+                Text {
+                  width: parent.width - helpEscHint.implicitWidth
+                  text: "Keyboard shortcuts"
+                  color: root.contentForeground
+                  font.family: root.contentFontFamily
+                  font.pixelSize: Style.font.title
+                }
+                Text {
+                  id: helpEscHint
+                  text: root.escHint
+                  color: root.dimForeground
+                  font.family: root.contentFontFamily
+                  font.pixelSize: Style.font.bodySmall
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+              }
+
+              Text {
+                width: parent.width
+                wrapMode: Text.WordWrap
+                text: root.searchFirst
+                  ? "Search first: just type to search. Actions are Ctrl+letter. Keyboard mode is in the Nordstart settings."
+                  : "Shortcuts first: single letters are actions; q or / starts a search. Keyboard mode is in the Nordstart settings."
+                color: root.dimForeground
+                font.family: root.contentFontFamily
+                font.pixelSize: Style.font.bodySmall
+              }
+
+              Grid {
+                id: helpGrid
+                width: parent.width
+                columns: 2
+                columnSpacing: Style.space(24)
+                rowSpacing: Style.space(6)
+
+                Repeater {
+                  model: root.browsingHelp ? Model.shortcutHelp(root.searchFirst, root.workspaceCount) : []
+
+                  Row {
+                    required property var modelData
+                    width: Math.floor((helpGrid.width - helpGrid.columnSpacing) / 2)
+                    spacing: Style.space(10)
+
+                    Text {
+                      id: helpKeys
+                      width: Style.space(84)
+                      text: modelData.keys
+                      color: Color.accent
+                      font.family: root.contentFontFamily
+                      font.pixelSize: Style.font.body
+                      elide: Text.ElideRight
+                    }
+
+                    Text {
+                      width: parent.width - helpKeys.width - parent.spacing
+                      text: modelData.label
+                      color: root.contentForeground
+                      font.family: root.contentFontFamily
+                      font.pixelSize: Style.font.body
+                      elide: Text.ElideRight
+                    }
+                  }
+                }
+              }
+            }
+
+            Column {
               id: storeBody
               visible: root.browsingStore
               width: parent.width
@@ -2053,7 +2596,7 @@ Panel {
 
                 Text {
                   id: storeEscHint
-                  text: "esc \u2192 workspaces"
+                  text: root.escHint
                   color: root.dimForeground
                   font.family: root.contentFontFamily
                   font.pixelSize: Style.font.bodySmall
@@ -2299,7 +2842,7 @@ Panel {
                         return
                       }
                       var value = text
-                      if (!root.overlayView && value.length > 0 && value.charAt(0) === "/") {
+                      if (!root.searchFirst && !root.overlayView && value.length > 0 && value.charAt(0) === "/") {
                         value = value.slice(1)
                         if (searchInput.text !== value) {
                           Qt.callLater(function() {
@@ -2316,60 +2859,147 @@ Panel {
                       root.searchQuery = value
                       root.appCursor = 0
                       root.storeCursor = 0
+                      if (root.searchFirst) {
+                        // The first letter swaps the grid for results; deleting
+                        // back to nothing swaps it back. A view with its own
+                        // list (windows, store, apps opened on purpose) just
+                        // filters instead.
+                        if (value.length > 0 && root.typeToSearchView) {
+                          root.enterView("apps", true)
+                          root.typedIntoApps = true
+                        } else if (value.length === 0 && root.typedIntoApps && root.browsingApps) {
+                          root.view = "workspaces"
+                          root.typedIntoApps = false
+                        }
+                        return
+                      }
                       if (value.length > 0 && !root.overlayView) root.enterApps(true)
                     }
-                    onActiveFocusChanged: if (activeFocus && !root.overlayView) root.enterApps(true)
+                    onActiveFocusChanged: if (activeFocus && !root.overlayView && !root.searchFirst) root.enterApps(true)
 
                     Keys.onPressed: function(event) {
+                      var ctrl = (event.modifiers & Qt.ControlModifier) !== 0
+                      var bare = (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) === 0
+                      var empty = searchInput.text === ""
+                      var modifierOnly = event.key === Qt.Key_Shift || event.key === Qt.Key_Control
+                        || event.key === Qt.Key_Alt || event.key === Qt.Key_Meta || event.key === Qt.Key_Super_L
+                        || event.key === Qt.Key_Super_R || event.key === Qt.Key_AltGr
+                      if (modifierOnly) return
+
+                      // A dialog or armed move-mode normally holds keyCatcher;
+                      // if the keyboard is here anyway, they still win.
+                      if (root.confirmingAny) {
+                        root.sessionDialogKey(event.key, event.modifiers)
+                        event.accepted = true
+                        return
+                      }
+                      if (root.movePending !== "") {
+                        var armed = event.text
+                        if (bare && armed.length === 1 && armed >= "0" && armed <= "9") root.handleDigit(armed)
+                        else root.movePending = ""
+                        event.accepted = true
+                        return
+                      }
+
                       if (event.key === Qt.Key_Escape) {
                         if (searchInput.text !== "") {
                           searchInput.text = ""
                           root.searchQuery = ""
+                        } else {
+                          root.handleEscape()
+                        }
+                        event.accepted = true
+                        return
+                      }
+                      if (event.key === Qt.Key_F1) {
+                        root.runPanelAction("help")
+                        event.accepted = true
+                        return
+                      }
+                      if (event.key === Qt.Key_Down || event.key === Qt.Key_Up) {
+                        root.moveCursor(0, event.key === Qt.Key_Down ? 1 : -1)
+                        event.accepted = true
+                        return
+                      }
+                      // With nothing typed there is no caret to move, so
+                      // left/right walk the grid like h/l do.
+                      if ((event.key === Qt.Key_Left || event.key === Qt.Key_Right) && empty
+                          && root.searchFirst && root.typeToSearchView) {
+                        root.moveCursor(event.key === Qt.Key_Right ? 1 : -1, 0)
+                        event.accepted = true
+                        return
+                      }
+                      if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter
+                          || (event.key === Qt.Key_Space && empty && root.searchFirst && root.typeToSearchView)) {
+                        var shift = (event.modifiers & Qt.ShiftModifier) !== 0
+                        if (root.browsingStore) root.activateStoreRow()
+                        else if (root.browsingWindows) root.activateWindowRow()
+                        else if (root.browsingApps) {
+                          if (shift) root.launchNewInstance(root.currentApp())
+                          else root.launchCatalogApp(root.appCursor)
+                        } else if (shift && root.currentApp()) root.launchNewInstance(root.currentApp())
+                        else root.activateCursor()
+                        event.accepted = true
+                        return
+                      }
+                      if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab) {
+                        root.switchPanel(root.tabDirectionFromEvent(event))
+                        event.accepted = true
+                        return
+                      }
+
+                      if (root.searchFirst && empty && bare && root.typeToSearchView) {
+                        // An empty search still switches workspaces, so
+                        // Super -> 3 keeps working. Once something is typed
+                        // the digits are text ("7zip").
+                        var t = event.text
+                        if (t === "0" && root.scratchpadEnabled && !root.overlayView) {
+                          root.toggleScratchpad()
                           event.accepted = true
                           return
                         }
-                        root.leaveOverlay()
-                        event.accepted = true
-                      } else if (event.key === Qt.Key_Down) {
-                        root.moveCursor(0, 1)
-                        event.accepted = true
-                      } else if (event.key === Qt.Key_Up) {
-                        root.moveCursor(0, -1)
-                        event.accepted = true
-                      } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                        if (root.browsingStore) root.activateStoreRow()
-                        else if (root.browsingWindows) root.activateWindowRow()
-                        else if (event.modifiers & Qt.ShiftModifier) root.launchNewInstance(root.currentApp())
-                        else root.launchCatalogApp(root.appCursor)
-                        event.accepted = true
-                      } else if (event.key === Qt.Key_M && (event.modifiers & Qt.ControlModifier)) {
-                        // A plain `m` types a letter here, the same reason
-                        // pinning is Ctrl+P and a new instance is Ctrl+N.
-                        root.requestMove()
-                        event.accepted = true
-                      } else if (event.key === Qt.Key_N && (event.modifiers & Qt.ControlModifier)) {
-                        root.launchNewInstance(root.currentApp())
-                        event.accepted = true
-                      } else if (event.key === Qt.Key_P && (event.modifiers & Qt.ControlModifier)) {
-                        root.togglePinnedAtCursor()
-                        event.accepted = true
-                      } else if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab) {
-                        root.switchPanel(root.tabDirectionFromEvent(event))
-                        event.accepted = true
+                        if (t.length === 1 && t >= "1" && t <= "9") {
+                          root.handleDigit(t)
+                          event.accepted = true
+                          return
+                        }
+                        if (t === "?") {
+                          root.runPanelAction("help")
+                          event.accepted = true
+                          return
+                        }
+                      }
+
+                      if (ctrl) {
+                        var letter = root.letterForKey(event.key)
+                        // A plain letter types here, which is why every action
+                        // is Ctrl+letter in this field. Shortcuts-first keeps
+                        // the three it always had, so Ctrl+A still selects all.
+                        if (!root.searchFirst && letter !== "m" && letter !== "n" && letter !== "p") return
+                        if (letter === "x" && root.browsingStore) {
+                          root.requestStoreUninstall()
+                          event.accepted = true
+                          return
+                        }
+                        if (root.runPanelAction(Model.panelKeyAction(letter, true))) event.accepted = true
                       }
                     }
                   }
                 }
 
                 Row {
-                  visible: searchInput.text.length === 0 && !searchInput.activeFocus
+                  // Search-first keeps the field focused, so the placeholder
+                  // has to show while it is focused too -- it is the only cue
+                  // that typing searches.
+                  visible: searchInput.text.length === 0 && (root.searchFirst || !searchInput.activeFocus)
                   anchors.verticalCenter: parent.verticalCenter
                   anchors.left: parent.left
-                  anchors.leftMargin: Style.space(26)
+                  anchors.leftMargin: Style.space(root.searchFirst ? 30 : 26)
                   spacing: Style.space(8)
                   z: 2
 
                   Text {
+                    visible: !root.searchFirst
                     text: "q"
                     color: root.keyHintForeground
                     font.family: root.contentFontFamily
@@ -2378,7 +3008,7 @@ Panel {
                   }
 
                   Text {
-                    text: Model.searchPlaceholder(root.view)
+                    text: Model.searchPlaceholder(root.view, root.searchFirst)
                     color: root.dimForeground
                     font.family: root.contentFontFamily
                     font.pixelSize: Style.font.subtitle
@@ -2390,7 +3020,7 @@ Panel {
                   enabled: !searchInput.activeFocus
                   hoverEnabled: true
                   cursorShape: Qt.IBeamCursor
-                  onClicked: root.enterApps(true)
+                  onClicked: root.searchFirst ? searchInput.forceActiveFocus() : root.enterApps(true)
                 }
               }
 
@@ -2404,15 +3034,6 @@ Panel {
               spacing: Style.space(10)
               height: parent.height
 
-              Text {
-                visible: !root.overlayView
-                anchors.verticalCenter: parent.verticalCenter
-                text: root.installedAppCount + " apps"
-                color: root.dimForeground
-                font.family: root.contentFontFamily
-                font.pixelSize: Style.font.bodySmall
-              }
-
               Item {
                 visible: !root.overlayView
                 width: visible ? allAppsRow.implicitWidth : 0
@@ -2424,14 +3045,16 @@ Panel {
                   anchors.verticalCenter: parent.verticalCenter
 
                   Text {
-                    text: "a"
+                    text: Model.keyHint("a", root.searchFirst)
                     color: root.keyHintForeground
                     font.family: root.contentFontFamily
                     font.pixelSize: Style.font.subtitle
                   }
 
                   Text {
-                    text: "all apps"
+                    // The count used to sit beside this as its own label; it is
+                    // the same destination, and the footer needed the room.
+                    text: root.installedAppCount > 0 ? root.installedAppCount + " apps" : "all apps"
                     color: allAppsMouse.containsMouse ? root.contentForeground : root.dimForeground
                     font.family: root.contentFontFamily
                     font.pixelSize: Style.font.bodySmall
@@ -2458,7 +3081,7 @@ Panel {
                   anchors.verticalCenter: parent.verticalCenter
 
                   Text {
-                    text: "w"
+                    text: Model.keyHint("w", root.searchFirst)
                     color: root.keyHintForeground
                     font.family: root.contentFontFamily
                     font.pixelSize: Style.font.subtitle
@@ -2482,6 +3105,40 @@ Panel {
               }
 
               Item {
+                visible: !root.overlayView
+                width: visible ? overviewFooterRow.implicitWidth : 0
+                height: parent.height
+
+                Row {
+                  id: overviewFooterRow
+                  spacing: Style.space(6)
+                  anchors.verticalCenter: parent.verticalCenter
+
+                  Text {
+                    text: Model.keyHint("o", root.searchFirst)
+                    color: root.keyHintForeground
+                    font.family: root.contentFontFamily
+                    font.pixelSize: Style.font.subtitle
+                  }
+
+                  Text {
+                    text: "overview"
+                    color: overviewFooterMouse.containsMouse ? root.contentForeground : root.dimForeground
+                    font.family: root.contentFontFamily
+                    font.pixelSize: Style.font.bodySmall
+                  }
+                }
+
+                MouseArea {
+                  id: overviewFooterMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.runPanelAction("overview")
+                }
+              }
+
+              Item {
                 visible: !root.overlayView && root.storeEnabled
                 width: visible ? storeFooterRow.implicitWidth : 0
                 height: parent.height
@@ -2492,7 +3149,7 @@ Panel {
                   anchors.verticalCenter: parent.verticalCenter
 
                   Text {
-                    text: "s"
+                    text: Model.keyHint("s", root.searchFirst)
                     color: root.keyHintForeground
                     font.family: root.contentFontFamily
                     font.pixelSize: Style.font.subtitle
@@ -2526,17 +3183,23 @@ Panel {
 
               SessionButton {
                 glyph: "󰸌"
-                hint: Model.companionKey("theme")
+                hint: Model.keyHint(Model.companionKey("theme"), root.searchFirst)
                 label: Model.companionLabel("theme", root.companionFacts)
                 muted: !Model.companionKnown("theme", root.companionFacts)
                 onActivated: root.openCompanion("theme")
               }
               SessionButton {
                 glyph: "󰕴"
-                hint: Model.companionKey("settings")
+                hint: Model.keyHint(Model.companionKey("settings"), root.searchFirst)
                 label: Model.companionLabel("settings", root.companionFacts)
                 muted: !Model.companionKnown("settings", root.companionFacts)
                 onActivated: root.openCompanion("settings")
+              }
+
+              SessionButton {
+                glyph: "?"
+                label: "Shortcuts"
+                onActivated: root.runPanelAction("help")
               }
 
               Rectangle {
@@ -2611,6 +3274,141 @@ Panel {
         onCanceled: root.companionConfirm = ""
         onConfirmed: root.confirmCompanionInstall()
       }
+
+      // Follows the pointer while an icon is dragged between workspace tiles;
+      // the MouseArea in WindowIconStrip moves it, the tiles' DropAreas take it.
+      Item {
+        id: dragGhost
+        z: 30
+        width: Style.space(30)
+        height: Style.space(30)
+        visible: root.windowDragActive
+        Drag.active: root.windowDragActive
+        Drag.keys: ["nordstart-window"]
+        Drag.hotSpot.x: width / 2
+        Drag.hotSpot.y: height / 2
+
+        Rectangle {
+          anchors.fill: parent
+          radius: Style.cornerRadius
+          color: Color.popups.background
+          border.width: Math.max(1, Style.space(1))
+          border.color: Color.accent
+        }
+
+        TintedIcon {
+          anchors.centerIn: parent
+          width: Style.space(20)
+          height: Style.space(20)
+          icon: root.dragIcon
+        }
+      }
+    }
+  }
+
+  // An app icon that follows the workspaceIconStyle setting: tinted to the
+  // panel foreground in Monochrome, as shipped in Original colors.
+  component TintedIcon: Item {
+    id: tinted
+    property string icon: ""
+    property color tint: root.contentForeground
+
+    Image {
+      id: tintedImage
+      anchors.fill: parent
+      fillMode: Image.PreserveAspectFit
+      sourceSize.width: Math.round(Math.min(width, height) * Screen.devicePixelRatio)
+      sourceSize.height: Math.round(Math.min(width, height) * Screen.devicePixelRatio)
+      source: root.appLibrary && tinted.icon ? root.appLibrary.iconSource(tinted.icon) : ""
+      asynchronous: true
+      visible: !root.monochromeIcons
+      layer.enabled: root.monochromeIcons
+    }
+
+    MultiEffect {
+      anchors.fill: tintedImage
+      source: tintedImage
+      visible: root.monochromeIcons
+      colorization: 1.0
+      colorizationColor: tinted.tint
+    }
+
+    // A class with no desktop entry (Electron, web apps) still gets a mark.
+    Text {
+      anchors.centerIn: parent
+      visible: tintedImage.status !== Image.Ready
+      text: ""
+      color: root.dimForeground
+      font.family: Style.bar.iconFont
+      font.pixelSize: Math.round(tinted.height * 0.8)
+    }
+  }
+
+  // The window icons on a workspace tile. Click one to go to that window;
+  // drag it onto another tile to move the window there.
+  component WindowIconStrip: Row {
+    id: strip
+    property int workspaceId: 0
+    property int iconSize: Style.space(16)
+    property int maxIcons: 3
+    readonly property var icons: root.workspaceWindowIcons(strip.workspaceId, strip.maxIcons)
+    spacing: Style.space(4)
+
+    Repeater {
+      model: strip.icons.items
+
+      Item {
+        id: iconCell
+        required property var modelData
+        width: strip.iconSize
+        height: strip.iconSize
+        opacity: root.windowDragActive && root.dragAddress === iconCell.modelData.address ? 0.3 : 1
+
+        TintedIcon {
+          anchors.fill: parent
+          icon: iconCell.modelData.icon
+        }
+
+        MouseArea {
+          id: iconDrag
+          anchors.fill: parent
+          anchors.margins: -Style.space(2)
+          hoverEnabled: true
+          preventStealing: true
+          cursorShape: root.windowDragActive ? Qt.ClosedHandCursor : Qt.PointingHandCursor
+          drag.target: dragGhost
+          drag.threshold: Style.space(4)
+          // Local, because onReleased (which clears the shared drag state)
+          // is delivered before onClicked.
+          property bool dragged: false
+          onPressed: {
+            iconDrag.dragged = false
+            root.beginWindowDrag(iconCell.modelData, iconCell.modelData.icon, strip.workspaceId, iconCell)
+          }
+          drag.onActiveChanged: if (drag.active) {
+            iconDrag.dragged = true
+            root.windowDragActive = true
+          }
+          onReleased: root.endWindowDrag()
+          onCanceled: root.endWindowDrag()
+          onClicked: {
+            if (iconDrag.dragged) return
+            var address = iconCell.modelData.address
+            if (strip.workspaceId > 0) root.dispatchWorkspace(strip.workspaceId)
+            if (address) root.focusWindowAddress(address)
+            root.close()
+          }
+        }
+      }
+    }
+
+    Text {
+      visible: strip.icons.extra > 0
+      anchors.verticalCenter: parent.verticalCenter
+      text: "+" + strip.icons.extra
+      color: root.dimForeground
+      font.family: root.contentFontFamily
+      font.pixelSize: Style.font.caption
     }
   }
 

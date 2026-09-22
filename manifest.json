@@ -39,7 +39,11 @@
       "appUsage": "",
       "workspaceNames": "",
       "moveFollowsWindow": false,
-      "showScratchpad": true
+      "showScratchpad": true,
+      "keyboardMode": "Search first",
+      "workspaceSwitchOverlay": true,
+      "searchRecentFiles": true,
+      "webSearchUrl": "https://duckduckgo.com/?q=%s"
     },
     "schema": [
       {
@@ -101,6 +105,17 @@
         "label": "Open on hover",
         "defaultValue": false,
         "description": "Open the launcher panel when the pointer rests on the grid icon. Off by default: clicking the icon, and the keyboard shortcut, still toggle it."
+      },
+      {
+        "key": "keyboardMode",
+        "type": "enum",
+        "label": "Keyboard",
+        "options": [
+          "Search first",
+          "Shortcuts first"
+        ],
+        "defaultValue": "Search first",
+        "description": "Search first: start typing the moment the launcher opens, like the Windows Start menu; digits still switch workspaces while the search is empty, and actions move to Ctrl+letter. Shortcuts first: single letters are actions, and q or / starts a search."
       },
       {
         "key": "showWorkspacePreview",
@@ -214,6 +229,27 @@
         "label": "Show scratchpad",
         "defaultValue": true,
         "description": "Show Hyprland's scratchpad (its special workspace) under the grid, with what is stashed in it. Press 0 to toggle it."
+      },
+      {
+        "key": "workspaceSwitchOverlay",
+        "type": "boolean",
+        "label": "Switch overlay",
+        "defaultValue": true,
+        "description": "Flash a small map of the workspace grid in the middle of the screen whenever the workspace changes, however you switched, so you can see where you landed."
+      },
+      {
+        "key": "searchRecentFiles",
+        "type": "boolean",
+        "label": "Search recent files",
+        "defaultValue": true,
+        "description": "Include recently opened files (from GTK's recently-used list) in the all-apps search."
+      },
+      {
+        "key": "webSearchUrl",
+        "type": "string",
+        "label": "Web search",
+        "defaultValue": "https://duckduckgo.com/?q=%s",
+        "description": "The last search result offers a web search. %s marks the query. Leave empty to turn it off; only http(s) addresses are used."
       }
     ]
   },

@@ -729,3 +729,214 @@ test("a named workspace keeps its name when empty and beside the app when busy",
   assert.equal(busy.name, "Firefox")
   assert.equal(busy.workspaceName, "web")
 })
+
+// ------------------------------------------------------------- panel keys
+
+test("keyboard mode defaults to search first", () => {
+  assert.equal(Model.parseKeyboardMode("Search first"), "search")
+  assert.equal(Model.parseKeyboardMode(""), "search")
+  assert.equal(Model.parseKeyboardMode(null), "search")
+  assert.equal(Model.parseKeyboardMode("Shortcuts first"), "shortcuts")
+})
+
+test("panel keys resolve the same action from a bare letter and from Ctrl", () => {
+  assert.equal(Model.panelKeyAction("a", false), "apps")
+  assert.equal(Model.panelKeyAction("a", true), "apps")
+  assert.equal(Model.panelKeyAction("A", false), "apps")
+  assert.equal(Model.panelKeyAction("o", true), "overview")
+  assert.equal(Model.panelKeyAction("t", true), "companion:theme")
+  assert.equal(Model.panelKeyAction("c", false), "companion:settings")
+  assert.equal(Model.panelKeyAction("z", false), "")
+})
+
+test("q and / only exist as bare keys; search-first has already focused the field", () => {
+  assert.equal(Model.panelKeyAction("q", false), "search")
+  assert.equal(Model.panelKeyAction("/", false), "search")
+  assert.equal(Model.panelKeyAction("q", true), "")
+  assert.equal(Model.panelKeyAction("?", true), "")
+})
+
+test("key hints say which form is live", () => {
+  assert.equal(Model.keyHint("a", true), "^a")
+  assert.equal(Model.keyHint("a", false), "a")
+  assert.equal(Model.keyHint("", true), "")
+})
+
+test("the shortcut sheet follows the mode", () => {
+  const search = Model.shortcutHelp(true, 9).map((r) => r.keys).join(" ")
+  const shortcuts = Model.shortcutHelp(false, 9).map((r) => r.keys).join(" ")
+  assert.ok(search.includes("^a") && search.includes("^o") && search.includes("type"))
+  assert.ok(!search.includes("q /"), "search-first has no q")
+  assert.ok(shortcuts.includes("q /") && shortcuts.includes("hjkl"))
+  assert.ok(!shortcuts.includes("^a"))
+  assert.ok(Model.shortcutHelp(false, 5).map((r) => r.keys).join(" ").includes("1–5"))
+})
+
+test("the search placeholder invites typing in search-first mode", () => {
+  assert.equal(Model.searchPlaceholder("workspaces", true), "type to search...")
+  assert.equal(Model.searchPlaceholder("workspaces", false), "search apps...")
+  assert.equal(Model.searchPlaceholder("windows", true), "search windows...")
+})
+
+// ------------------------------------------------------ workspace switching
+
+test("grid neighbours walk a line left/right and a row up/down", () => {
+  assert.equal(Model.gridNeighbor(3, "right", 9), 4, "right wraps onto the next row, like 1..9 in a line")
+  assert.equal(Model.gridNeighbor(1, "left", 9), 1, "stops at the first")
+  assert.equal(Model.gridNeighbor(9, "right", 9), 9, "stops at the last")
+  assert.equal(Model.gridNeighbor(2, "down", 9), 5)
+  assert.equal(Model.gridNeighbor(8, "down", 9), 8, "no row below")
+  assert.equal(Model.gridNeighbor(5, "up", 9), 2)
+  assert.equal(Model.gridNeighbor(9, "next", 9), 1, "next wraps")
+  assert.equal(Model.gridNeighbor(1, "prev", 9), 9, "prev wraps")
+  assert.equal(Model.gridNeighbor(5, "down", 6), 5, "5 + 3 is past a six-workspace grid")
+  assert.equal(Model.gridNeighbor(5, "bogus", 9), 5)
+})
+
+test("scrolling steps between the pills the bar actually shows", () => {
+  assert.equal(Model.adjacentBarWorkspace([1, 2, 3, 5], 3, 1), 5, "skips a hidden 4")
+  assert.equal(Model.adjacentBarWorkspace([1, 2, 3, 5], 5, 1), 0, "nothing past the last")
+  assert.equal(Model.adjacentBarWorkspace([1, 2, 3, 5], 1, -1), 0)
+  assert.equal(Model.adjacentBarWorkspace([1, 2, 3, 5], 4, 1), 5, "from a workspace with no pill")
+  assert.equal(Model.adjacentBarWorkspace([1, 2, 3, 5], 4, -1), 3)
+  assert.equal(Model.adjacentBarWorkspace([], 1, 1), 0)
+})
+
+test("workspace window icons list each window and count the overflow", () => {
+  const entries = {
+    byId: (id) => (id === "firefox" ? { id: "firefox", name: "Firefox", icon: "firefox-icon" } : null),
+    heuristicLookup: () => null
+  }
+  const ws = workspace(2, [
+    toplevel("firefox", "a", { address: "0x1" }),
+    toplevel("Alacritty", "b", { address: "0x2", activated: true }),
+    toplevel("code", "c", { address: "0x3" })
+  ])
+  const icons = Model.workspaceWindowIcons(ws, entries, null, 2)
+  assert.equal(icons.items.map((i) => i.address).join(","), "0x1,0x2")
+  assert.equal(icons.extra, 1)
+  assert.equal(icons.items[0].icon, "firefox-icon")
+  assert.equal(icons.items[1].activated, true)
+  assert.equal(Model.workspaceWindowIcons(null, entries, null, 3).items.length, 0)
+})
+
+// --------------------------------------------------------------- calculator
+
+test("the calculator evaluates arithmetic without eval", () => {
+  assert.equal(Model.evaluateExpression("2+3*4"), 14)
+  assert.equal(Model.evaluateExpression("(2+3)*4"), 20)
+  assert.equal(Model.evaluateExpression("2^10"), 1024)
+  assert.equal(Model.evaluateExpression("-2^2"), -4, "power binds tighter than unary minus")
+  assert.equal(Model.evaluateExpression("2^3^2"), 512, "power is right-associative")
+  assert.equal(Model.evaluateExpression("3(4+1)"), 15, "implicit multiplication before a bracket")
+  assert.equal(Model.evaluateExpression("sqrt(16)"), 4)
+  assert.equal(Model.evaluateExpression("1,5*2"), 3, "a comma is a decimal point")
+  assert.equal(Model.evaluateExpression("6 × 7"), 42)
+  assert.equal(Model.evaluateExpression("=10 % 4"), 2)
+})
+
+test("the calculator rejects anything that is not arithmetic", () => {
+  assert.equal(Model.evaluateExpression("(2+3"), null)
+  assert.equal(Model.evaluateExpression("2+"), null)
+  assert.equal(Model.evaluateExpression("alert(1)"), null)
+  assert.equal(Model.evaluateExpression("constructor"), null)
+  assert.equal(Model.evaluateExpression("1/0"), null, "infinity is not an answer")
+  assert.equal(Model.evaluateExpression(""), null)
+})
+
+test("a calculator row appears only for clear arithmetic", () => {
+  assert.equal(Model.calculatorResult("2+2").display, "4")
+  assert.equal(Model.calculatorResult("0.1+0.2").display, "0.3")
+  assert.equal(Model.calculatorResult("=2pi").display, "6.28318530718")
+  assert.equal(Model.calculatorResult("7zip"), null, "an app name with a digit")
+  assert.equal(Model.calculatorResult("2048"), null, "a bare number")
+  assert.equal(Model.calculatorResult("-5"), null, "a signed bare number")
+  assert.equal(Model.calculatorResult("firefox"), null)
+})
+
+test("numbers format without float noise", () => {
+  assert.equal(Model.formatNumber(0.30000000000000004), "0.3")
+  assert.equal(Model.formatNumber(1e20), "1e+20")
+  assert.equal(Model.formatNumber(7.45645430685, 6), "7.45645")
+  assert.equal(Model.formatNumber(0), "0")
+})
+
+// ---------------------------------------------------------- unit conversion
+
+test("units convert within a category", () => {
+  assert.equal(Model.convertUnits("12 km to mi").display, "7.45645 mi")
+  assert.equal(Model.convertUnits("100 f to c").display, "37.7778 °C")
+  assert.equal(Model.convertUnits("0 c in f").display, "32 °F")
+  assert.equal(Model.convertUnits("5 lbs as kg").display, "2.26796 kg")
+  assert.equal(Model.convertUnits("1 GiB to MB").display, "1073.74 MB")
+  assert.equal(Model.convertUnits("90 min to h").plain, "1.5")
+  assert.equal(Model.convertUnits("100 km/h to mph").display, "62.1371 mph")
+})
+
+test("unit conversion refuses mismatched or unknown units", () => {
+  assert.equal(Model.convertUnits("10 kg to km"), null)
+  assert.equal(Model.convertUnits("10 foo to bar"), null)
+  assert.equal(Model.convertUnits("10 km to km"), null)
+  assert.equal(Model.convertUnits("firefox"), null)
+})
+
+// ------------------------------------------------------------ recent files
+
+const XBEL = `<?xml version="1.0"?>
+<xbel version="1.0">
+  <bookmark href="file:///home/me/Documents/report%20final.pdf" added="2026-09-01T10:00:00Z" modified="2026-09-01T10:00:00Z" visited="2026-09-01T10:00:00Z">
+  </bookmark>
+  <bookmark href="file:///home/me/notes/budget.ods" added="2026-09-20T10:00:00Z" modified="2026-09-20T10:00:00Z">
+  </bookmark>
+  <bookmark href="https://example.com/x" modified="2026-09-21T10:00:00Z"></bookmark>
+  <bookmark href="file:///tmp/a&amp;b.txt" modified="2026-09-10T10:00:00Z"></bookmark>
+</xbel>`
+
+test("recent files parse from xbel, newest first, local files only", () => {
+  const files = Model.parseRecentFiles(XBEL, "/home/me", 50)
+  assert.equal(files.map((f) => f.name).join("|"), "budget.ods|a&b.txt|report final.pdf")
+  assert.equal(files[0].dir, "~/notes")
+  assert.equal(files[2].path, "/home/me/Documents/report final.pdf")
+  assert.equal(Model.parseRecentFiles("", "/home/me", 50).length, 0)
+})
+
+test("recent files match every word of the query, prefix first", () => {
+  const files = Model.parseRecentFiles(XBEL, "/home/me", 50)
+  assert.equal(Model.matchRecentFiles(files, "report fin", 3).map((f) => f.name).join("|"), "report final.pdf")
+  assert.equal(Model.matchRecentFiles(files, "b", 3).length, 0, "one letter is too broad")
+  assert.equal(Model.matchRecentFiles(files, ".o", 3).map((f) => f.name).join("|"), "budget.ods")
+})
+
+// ------------------------------------------------------------- web search
+
+test("web search builds only http(s) URLs", () => {
+  assert.equal(Model.webSearchUrl("https://duckduckgo.com/?q=%s", "a b&c"), "https://duckduckgo.com/?q=a%20b%26c")
+  assert.equal(Model.webSearchUrl("https://kagi.com/search?q=", "x"), "https://kagi.com/search?q=x")
+  assert.equal(Model.webSearchUrl("file:///etc/%s", "x"), "")
+  assert.equal(Model.webSearchUrl("", "x"), "")
+  assert.equal(Model.webSearchUrl("https://x/?q=%s", "  "), "")
+})
+
+test("search extras put answers first and the web last", () => {
+  const files = Model.parseRecentFiles(XBEL, "/home/me", 50)
+  const math = Model.searchExtras("2*21", { webTemplate: "https://duckduckgo.com/?q=%s" })
+  assert.equal(math.before.map((r) => r.kind + ":" + r.value).join(","), "calc:42")
+  assert.equal(math.after.map((r) => r.kind).join(","), "web")
+  assert.equal(Model.searchExtras("3 km to m", {}).before[0].kind, "convert")
+  const report = Model.searchExtras("report", { recentFiles: files, webTemplate: "" })
+  assert.equal(report.after.map((r) => r.kind + ":" + r.name).join(","), "file:report final.pdf")
+  assert.equal(Model.searchExtras("", { webTemplate: "https://x/?q=%s" }).after.length, 0)
+})
+
+test("extra rows get their own hint, never a new-window one", () => {
+  assert.equal(Model.catalogHint({ kind: "calc" }, true), "↵ copy")
+  assert.equal(Model.catalogHint({ kind: "web" }, false), "↵ search")
+  assert.equal(Model.catalogHint({ kind: "file" }, false), "↵ open")
+})
+
+test("= starts math and units, since a leading digit switches workspace in search-first", () => {
+  assert.equal(Model.convertUnits("=12 km to mi").display, "7.45645 mi")
+  assert.equal(Model.searchExtras("= 3 km to m", {}).before[0].kind, "convert")
+  assert.equal(Model.searchExtras("=2*21", {}).before[0].value, "42")
+  assert.ok(Model.shortcutHelp(true, 9).some((r) => r.keys === "="), "the sheet says how")
+})
