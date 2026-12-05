@@ -126,6 +126,7 @@ test("guard script emits one line per guard and round-trips through the parser",
   const script = Store.storeGuardScript(records)
 
   assert.ok(script.includes("pacman -Qq"), "uses a single installed-package snapshot")
+  assert.ok(script.includes("omarchy-menu-packages"), "reuses Omarchy 4.6's runtime package snapshot cache")
   assert.ok(script.includes("browser.firefox:i:1"))
   assert.ok(script.includes("browser.firefox:r:1"))
   assert.equal(Store.storeGuardScript([]), "")
@@ -411,9 +412,9 @@ test("pluginCommand only acts on a repo that has actually moved", () => {
 
   assert.equal(cmd.mode, "argv", "assembled by us, so it goes out as argv")
   assert.equal(cmd.argv[0], "omarchy-launch-floating-terminal-with-presentation")
-  // The restart is the point: omarchy-plugin-update ends in rescanPlugins,
-  // which leaves the QML engine on its cached compilation.
-  assert.equal(cmd.argv[1], "omarchy-plugin-update mirador && omarchy-restart-shell")
+  // Omarchy 4.6's omarchy-plugin-update ends in `reloadPlugins`, which clears
+  // Qt's QML component cache without restarting the entire shell.
+  assert.equal(cmd.argv[1], "omarchy-plugin-update mirador")
 
   assert.equal(Store.storeCommand({ kind: "plugin", pluginId: "mirador", state: "ok" }), null)
   assert.equal(Store.storeCommand({ kind: "plugin", pluginId: "mirador", state: "local" }), null)

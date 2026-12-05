@@ -236,12 +236,18 @@ test("app list cursor clamps and session commands map", () => {
   assert.equal(Model.moveAppCursor(3, 2, 10), 5)
   assert.equal(Model.moveAppCursor(9, 1, 10), 9)
   assert.equal(Model.moveAppCursor(0, 1, 0), 0)
+  assert.equal(Model.sessionCommand("lock"), "omarchy-system-lock")
+  assert.equal(Model.sessionCommand("suspend"), "systemctl suspend")
   assert.equal(Model.sessionCommand("logout"), "omarchy-system logout")
   assert.equal(Model.sessionCommand("reboot"), "omarchy-system reboot")
+  assert.equal(Model.sessionCommand("firmware"), "omarchy-system firmware")
   assert.equal(Model.sessionCommand("shutdown"), "omarchy-system shutdown")
   assert.equal(Model.sessionPrompt("shutdown"), "power off?")
   assert.equal(Model.sessionConfirmText("shutdown"), "Power off")
   assert.equal(Model.sessionNeedsConfirm("reboot"), true)
+  assert.equal(Model.sessionNeedsConfirm("firmware"), true)
+  assert.equal(Model.sessionNeedsConfirm("lock"), false)
+  assert.equal(Model.sessionNeedsConfirm("suspend"), false)
   assert.equal(Model.sessionNeedsConfirm("logout"), false)
 })
 
@@ -635,7 +641,9 @@ test("a better text match outranks a more recent window", () => {
 test("windowHint names the live move key, without repeating the badge", () => {
   const row = Model.windowRows([win("firefox", "Home", { focus: 0, wsId: 4 })], winEntries, null, null, null)[0]
   assert.ok(Model.windowHint(row, false).indexOf(" m move") >= 0)
+  assert.ok(Model.windowHint(row, false).indexOf("x close") >= 0)
   assert.ok(Model.windowHint(row, true).indexOf("^m move") >= 0)
+  assert.ok(Model.windowHint(row, true).indexOf("^x close") >= 0)
   // The workspace badge renders right beside the hint, so repeating it here
   // just says the same thing twice.
   assert.equal(Model.windowHint(row, false).indexOf("workspace"), -1)
@@ -654,12 +662,21 @@ test("moveWindowDispatch builds both hyprland syntaxes", () => {
   assert.equal(Model.moveWindowDispatch("3", false, true), 'hl.dsp.window.move({ workspace = "3", follow = false })')
   assert.equal(Model.moveWindowDispatch("3", true, true), 'hl.dsp.window.move({ workspace = "3" })')
   assert.equal(Model.moveWindowDispatch("12", false, true), 'hl.dsp.window.move({ workspace = "12", follow = false })')
+  assert.equal(
+    Model.moveWindowDispatch("12", false, true, "abc123"),
+    'hl.dsp.window.move({ workspace = "12", follow = false, window = "address:0xabc123" })'
+  )
+  assert.equal(
+    Model.moveWindowDispatch("3", true, true, "0xdeadbeef"),
+    'hl.dsp.window.move({ workspace = "3", window = "address:0xdeadbeef" })'
+  )
   assert.equal(Model.moveWindowDispatch("3", false, false), "movetoworkspacesilent 3")
+  assert.equal(Model.moveWindowDispatch("3", false, false, "0x1a"), "movetoworkspacesilent 3,address:0x1a")
   assert.equal(Model.moveWindowDispatch("3", true, false), "movetoworkspace 3")
   assert.ok(Model.moveWindowDispatch("special:scratchpad", false, false).indexOf("special:scratchpad") > 0)
 })
 
-test("moveWindowDispatch refuses anything that is not a workspace", () => {
+test("moveWindowDispatch and closeWindowDispatch refuse invalid targets or addresses", () => {
   // A dispatch is fire-and-forget, so a bad target fails silently in the
   // compositor. Refusing here is the only place it can be caught.
   assert.equal(Model.moveWindowDispatch("3; rm -rf /", false, false), "")
@@ -668,9 +685,15 @@ test("moveWindowDispatch refuses anything that is not a workspace", () => {
   assert.equal(Model.moveWindowDispatch("abc", false, false), "")
   assert.equal(Model.moveWindowDispatch("", false, false), "")
   assert.equal(Model.moveWindowDispatch("special:has spaces", false, false), "")
+  assert.equal(Model.moveWindowDispatch("3", false, true, "0x12; evil"), "")
+
+  assert.equal(Model.closeWindowDispatch("deadbeef", true), 'hl.dsp.window.close({ window = "address:0xdeadbeef" })')
+  assert.equal(Model.closeWindowDispatch("0xdeadbeef", false), "closewindow address:0xdeadbeef")
+  assert.equal(Model.closeWindowDispatch("not-hex", true), "")
+  assert.equal(Model.closeWindowDispatch("", true), "")
 })
 
-test("monitor workspace blocks and dispatchers follow Omarchy 4.6 layout", () => {
+test("monitor workspace blocks, guest workspaces, and dispatchers follow Omarchy 4.6 layout", () => {
   const blocks = Model.parseMonitorBlocks("0\teDP-1\tBuilt-in\n1\tDP-2\tExternal\n2\t\tUnplugged\n")
   assert.equal(blocks["eDP-1"], 0)
   assert.equal(blocks["DP-2"], 1)
@@ -684,9 +707,17 @@ test("monitor workspace blocks and dispatchers follow Omarchy 4.6 layout", () =>
   assert.equal(Model.workspaceIdForSlot(3, 1), 13)
   assert.equal(Model.workspaceIds(3, 1).join(","), "11,12,13")
 
-  const spaces = { values: [{ id: 12, toplevels: { values: [{ title: "code" }] } }, { id: 17, toplevels: { values: [{ title: "web" }] } }] }
+  const spaces = {
+    values: [
+      { id: 12, monitor: { name: "DP-2" }, toplevels: { values: [{ title: "code" }] } },
+      { id: 17, monitor: { name: "DP-2" }, toplevels: { values: [{ title: "web" }] } },
+      { id: 23, monitor: { name: "DP-2" }, toplevels: { values: [{ title: "guest" }] } },
+      { id: 24, monitor: { name: "DP-2" }, toplevels: { values: [] } }
+    ]
+  }
   assert.equal(Model.workspaceBarIds(9, spaces, 12, "First five and occupied", 1).join(","), "11,12,13,14,15,17")
-  assert.equal(Model.workspaceBarIds(9, spaces, 12, "Active and occupied", 1).join(","), "12,17")
+  assert.equal(Model.workspaceBarIds(9, spaces, 12, "First five and occupied", 1, "DP-2").join(","), "11,12,13,14,15,17,23")
+  assert.equal(Model.workspaceBarIds(9, spaces, 12, "Active and occupied", 1, "DP-2").join(","), "12,17,23")
   assert.equal(Model.firstEmptyWorkspace(9, spaces, 1), 11)
 
   assert.equal(Model.focusWorkspaceDispatch(13, true, 1, "DP-2"), 'o.workspaces.focus(3, "DP-2")')

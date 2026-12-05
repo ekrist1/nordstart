@@ -351,3 +351,33 @@ test("lint: no Omarchy 4.6 removed paths/commands or Style.bar.iconFont family b
     assert.deepEqual(issues, [], `${file}: ${issues.join("; ")}`)
   }
 })
+
+// ---------------------------------------------------------------------------
+// 7. Every i18n key referenced in QML exists in i18n/en.json
+
+function findMissingI18nKeys(source, catalog) {
+  const missing = []
+  for (const m of source.matchAll(/\bstrings\.t\(\s*"([^"]+)"/g)) {
+    const key = m[1]
+    if (typeof catalog[key] !== "string" || !catalog[key]) missing.push(`missing string key "${key}"`)
+  }
+  for (const m of source.matchAll(/\bstrings\.tn\(\s*"([^"]+)"/g)) {
+    const key = m[1]
+    const val = catalog[key]
+    if (!val || typeof val !== "object" || typeof val.one !== "string" || typeof val.other !== "string")
+      missing.push(`missing plural key "${key}"`)
+  }
+  return missing
+}
+
+test("lint: every strings.t() / strings.tn() key exists in i18n/en.json", () => {
+  const catalog = JSON.parse(read("i18n/en.json"))
+  assert.equal(findMissingI18nKeys('strings.t("does.not.exist")', catalog).length, 1)
+  assert.equal(findMissingI18nKeys('strings.tn("panel.empty", 2)', catalog).length, 1, "non-plural key used with tn")
+  assert.equal(findMissingI18nKeys('strings.tn("preview.windows", 2)', catalog).length, 0)
+
+  for (const file of QML_FILES) {
+    const missing = findMissingI18nKeys(read(file), catalog)
+    assert.deepEqual(missing, [], `${file}: ${missing.join("; ")}`)
+  }
+})

@@ -430,21 +430,43 @@ function workspaceById(workspaces, id) {
 
 // Keep the bar compact by default: show the focused workspace and every
 // occupied workspace.  "all" mirrors the launcher's configured workspace
-// count for people who use the bar as a complete workspace map.
-function workspaceBarIds(count, workspaces, focusedId, mode, block) {
+// count for people who use the bar as a complete workspace map. When
+// monitorName is given, occupied guest workspaces (from an unplugged monitor
+// that landed on this monitor) are appended after the monitor's own block.
+function workspaceBarIds(count, workspaces, focusedId, mode, block, monitorName) {
   var ids = workspaceIds(count, block)
   var visibility = String(mode || "").toLowerCase()
-  if (visibility.indexOf("all") === 0) return ids
-
   var visible = []
-  var focused = Math.trunc(Number(focusedId))
-  for (var i = 0; i < ids.length; i++) {
-    var id = ids[i]
-    var stockMinimum = visibility.indexOf("first five") === 0 && workspaceSlotOf(id) <= 5
-    if (stockMinimum || id === focused || workspaceOccupied(workspaceById(workspaces, id)))
-      visible.push(id)
+
+  if (visibility.indexOf("all") === 0) {
+    visible = ids.slice()
+  } else {
+    var focused = Math.trunc(Number(focusedId))
+    for (var i = 0; i < ids.length; i++) {
+      var id = ids[i]
+      var stockMinimum = visibility.indexOf("first five") === 0 && workspaceSlotOf(id) <= 5
+      if (stockMinimum || id === focused || workspaceOccupied(workspaceById(workspaces, id)))
+        visible.push(id)
+    }
+    if (!visible.length) visible.push(ids[0])
   }
-  if (!visible.length) visible.push(ids[0])
+
+  if (monitorName) {
+    var ownedBlock = Math.max(0, Math.trunc(Number(block) || 0))
+    var values = workspaces && workspaces.values ? workspaces.values : []
+    var guests = []
+    for (var j = 0; j < values.length; j++) {
+      var ws = values[j]
+      if (!ws || !(ws.id > 0)) continue
+      if (workspaceBlockOf(ws.id) === ownedBlock) continue
+      if (ws.monitor && ws.monitor.name === monitorName && workspaceOccupied(ws)) {
+        if (visible.indexOf(ws.id) < 0 && guests.indexOf(ws.id) < 0) guests.push(ws.id)
+      }
+    }
+    guests.sort(function(a, b) { return a - b })
+    for (var g = 0; g < guests.length; g++) visible.push(guests[g])
+  }
+
   return visible
 }
 
@@ -1212,7 +1234,7 @@ function rankWindowRows(rows, query) {
 // right of this text and already says it.
 function windowHint(row, searchFocused) {
   if (!row) return ""
-  return "↵ focus · " + (searchFocused ? "^m" : "m") + " move"
+  return "↵ focus · " + (searchFocused ? "^m move · ^x close" : "m move · x close")
 }
 
 function searchPlaceholder(view, searchFirst) {
@@ -1235,6 +1257,13 @@ function isMoveTarget(target) {
   return /^([1-9][0-9]*|special:[a-z0-9_-]+)$/.test(String(target || ""))
 }
 
+function normalizeWindowAddress(address) {
+  var raw = String(address || "").trim()
+  if (!raw) return ""
+  if (/^[0-9a-fA-F]+$/.test(raw)) raw = "0x" + raw
+  return /^0x[0-9a-fA-F]+$/.test(raw) ? raw : ""
+}
+
 function emptyWorkspaceDispatch(lua) {
   return lua ? 'hl.dsp.focus({ workspace = "emptyn" })' : "workspace emptyn"
 }
@@ -1253,17 +1282,29 @@ function scratchpadTarget() {
   return SPECIAL_PREFIX + SCRATCHPAD_NAME
 }
 
-// Moves the *focused* window. Whether the lua form accepts a `window =`
-// selector is unverified, so callers focus the window first and move it second.
-function moveWindowDispatch(target, follow, lua) {
+// Moves the focused window, or a specific window when `address` is given
+// (Omarchy 4.6's monitor-workspaces.lua confirms `window = "address:..."`).
+function moveWindowDispatch(target, follow, lua, address) {
   var value = String(target || "")
   if (!isMoveTarget(value)) return ""
+  var addr = address ? normalizeWindowAddress(address) : ""
+  if (address && !addr) return ""
   if (lua) {
-    return follow
-      ? 'hl.dsp.window.move({ workspace = "' + value + '" })'
-      : 'hl.dsp.window.move({ workspace = "' + value + '", follow = false })'
+    var parts = ['workspace = "' + value + '"']
+    if (!follow) parts.push("follow = false")
+    if (addr) parts.push('window = "address:' + addr + '"')
+    return "hl.dsp.window.move({ " + parts.join(", ") + " })"
   }
-  return (follow ? "movetoworkspace " : "movetoworkspacesilent ") + value
+  var base = (follow ? "movetoworkspace " : "movetoworkspacesilent ") + value
+  return addr ? (base + ",address:" + addr) : base
+}
+
+function closeWindowDispatch(address, lua) {
+  var addr = normalizeWindowAddress(address)
+  if (!addr) return ""
+  return lua
+    ? 'hl.dsp.window.close({ window = "address:' + addr + '" })'
+    : ("closewindow address:" + addr)
 }
 
 function isSpecialName(name) {
@@ -1314,8 +1355,11 @@ function scratchpadLabel(info) {
 }
 
 var SESSION_ACTIONS = {
+  lock: { command: "omarchy-system-lock", prompt: "lock screen?", confirm: false, confirmText: "Lock" },
+  suspend: { command: "systemctl suspend", prompt: "suspend?", confirm: false, confirmText: "Suspend" },
   logout: { command: "omarchy-system logout", prompt: "log out?", confirm: false, confirmText: "Log out" },
   reboot: { command: "omarchy-system reboot", prompt: "reboot?", confirm: true, confirmText: "Reboot" },
+  firmware: { command: "omarchy-system firmware", prompt: "reboot to BIOS?", confirm: true, confirmText: "Reboot" },
   shutdown: { command: "omarchy-system shutdown", prompt: "power off?", confirm: true, confirmText: "Power off" }
 }
 

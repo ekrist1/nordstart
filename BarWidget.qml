@@ -6,6 +6,7 @@ import Quickshell.Hyprland
 import Quickshell.Io
 import Quickshell.Wayland
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "NordstartModel.js" as Model
 import "AppIcons.js" as AppIcons
@@ -26,7 +27,8 @@ BarWidget {
   readonly property bool showLauncherButton: setting("showLauncherButton", true) === true
   readonly property var appNames: Model.parseNameMap(setting("appNames", null))
   readonly property var workspaceNames: setting("workspaceNames", "")
-  readonly property var appLibrary: bar && bar.shell ? bar.shell.appLibrary : null
+  readonly property var hostAppLibrary: bar && bar.shell ? bar.shell.appLibrary : null
+  readonly property var appLibrary: hostAppLibrary || localAppLibrary
   readonly property bool pillsVisible: workspaceBarStyle.toLowerCase().indexOf("pill") >= 0
   readonly property bool launcherVisible: showLauncherButton || !pillsVisible
   readonly property bool hyprlandUsesLua: Hyprland.usingLua !== false
@@ -45,7 +47,8 @@ BarWidget {
     var _ = Hyprland.workspaces.values
     var __ = Hyprland.focusedWorkspace
     return Model.workspaceBarIds(root.workspaceCount, Hyprland.workspaces,
-                                 root.activeWorkspaceId, root.workspaceBarVisibility, root.workspaceBlock)
+                                 root.activeWorkspaceId, root.workspaceBarVisibility,
+                                 root.workspaceBlock, root.monitorName)
   }
   readonly property bool opened: panelLoader.item ? panelLoader.item.opened === true : false
   readonly property bool popoutSwitchClosing: panelLoader.item ? panelLoader.item.popoutSwitchClosing === true : false
@@ -95,6 +98,18 @@ BarWidget {
   property int lastFocusedWorkspaceId: 0
   // Touchpads scroll in small steps; one workspace per notch's worth.
   property real wheelAccumulated: 0
+  // Deferred action queued when the lazy Panel.qml loader is woken on first use.
+  property var pendingPanelAction: null
+
+  Commons.Translations {
+    id: strings
+    directory: Qt.resolvedUrl("i18n")
+  }
+
+  LocalAppLibrary {
+    id: localAppLibrary
+    enabled: !root.hostAppLibrary
+  }
 
   implicitWidth: barLayout.implicitWidth
   implicitHeight: barLayout.implicitHeight
@@ -149,6 +164,16 @@ BarWidget {
       : ("focuswindow address:" + address))
   }
 
+  function closeWindow(top) {
+    if (!top) return
+    if (top.wayland && typeof top.wayland.close === "function") {
+      top.wayland.close()
+      return
+    }
+    var request = Model.closeWindowDispatch(Model.toplevelAddress(top), root.hyprlandUsesLua)
+    if (request) Hyprland.dispatch(request)
+  }
+
   function scheduleWorkspacePreview(id, anchor) {
     if (workspaceHoverPreview.toLowerCase() === "off") return
     // The launcher panel owns the screen while it is open; a hover preview
@@ -189,18 +214,28 @@ BarWidget {
     workspacePreview.open = false
   }
 
+  function ensurePanel(action) {
+    if (panelLoader.item) return true
+    root.pendingPanelAction = action
+    panelLoader.active = true
+    return false
+  }
+
   function open() {
     closeWorkspacePreview()
-    if (panelLoader.item) panelLoader.item.open()
+    if (!ensurePanel({ kind: "open" })) return
+    panelLoader.item.open()
   }
 
   function close() {
+    root.pendingPanelAction = null
     if (panelLoader.item) panelLoader.item.close()
   }
 
   function togglePanel() {
     closeWorkspacePreview()
-    if (panelLoader.item) panelLoader.item.toggle()
+    if (!ensurePanel({ kind: "open" })) return
+    panelLoader.item.toggle()
   }
 
   // IPC entry points into a specific view. Asking for the view that is
@@ -208,8 +243,8 @@ BarWidget {
   // Mission Control and Task View do.
   function openView(view, query) {
     closeWorkspacePreview()
+    if (!ensurePanel({ kind: "view", view: view, query: query || "" })) return
     var panel = panelLoader.item
-    if (!panel) return
     if (!query && panel.opened && panel.view === view) {
       panel.close()
       return
@@ -244,6 +279,18 @@ BarWidget {
 
   Component.onCompleted: root.lastFocusedWorkspaceId = root.focusedWorkspaceId
 
+  Connections {
+    target: Hyprland
+    function onRawEvent(event) {
+      var name = event ? String(event.name) : ""
+      var switched = name === "workspacev2" && root.monitor !== null && root.monitor.focused
+      if (switched || name === "moveworkspacev2" || name === "changeworkspaceid") {
+        Hyprland.refreshMonitors()
+        Hyprland.refreshWorkspaces()
+      }
+    }
+  }
+
   FileView {
     path: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/omarchy/monitors/workspaces"
     watchChanges: true
@@ -273,16 +320,17 @@ BarWidget {
     acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
     onWheel: function(event) {
       var delta = event.angleDelta.y !== 0 ? event.angleDelta.y : event.angleDelta.x
-      root.wheelAccumulated += delta
-      if (Math.abs(root.wheelAccumulated) < 120) return
-      var step = root.wheelAccumulated < 0 ? 1 : -1
-      root.wheelAccumulated = 0
+      var wheel = Util.wheelSteps(root.wheelAccumulated, delta)
+      root.wheelAccumulated = wheel.remainder
+      if (wheel.steps === 0) return
+      var step = wheel.steps < 0 ? 1 : -1
       var target = Model.adjacentBarWorkspace(root.visibleWorkspaceIds, root.activeWorkspaceId, step)
       if (target > 0) root.focusWorkspace(target)
     }
   }
 
   function closeForPopoutSwitch() {
+    root.pendingPanelAction = null
     closeWorkspacePreview()
     if (panelLoader.item) panelLoader.item.closeForPopoutSwitch()
   }
@@ -303,12 +351,19 @@ BarWidget {
 
   Loader {
     id: panelLoader
-    active: true
+    active: false
     source: Qt.resolvedUrl("Panel.qml")
     visible: false
     onLoaded: {
       root.injectPanel()
-      Qt.callLater(root.injectPanel)
+      var pending = root.pendingPanelAction
+      root.pendingPanelAction = null
+      Qt.callLater(function() {
+        root.injectPanel()
+        if (!pending || !panelLoader.item) return
+        if (pending.kind === "view") panelLoader.item.showView(pending.view, pending.query)
+        else panelLoader.item.open()
+      })
     }
   }
 
@@ -367,8 +422,12 @@ BarWidget {
       Item {
         id: workspacePill
         required property int modelData
+        required property int index
         readonly property int workspaceId: modelData
         readonly property int workspaceSlot: Model.workspaceSlotOf(workspaceId)
+        readonly property bool firstGuest: Model.workspaceBlockOf(workspaceId) !== root.workspaceBlock
+          && index > 0
+          && Model.workspaceBlockOf(root.visibleWorkspaceIds[index - 1]) === root.workspaceBlock
         readonly property var info: root.workspaceInfo(workspaceId)
         readonly property bool focused: root.activeWorkspaceId === workspaceId
         readonly property string appIcon: root.workspaceIcon(workspaceId)
@@ -382,6 +441,9 @@ BarWidget {
           : Qt.rgba(ink.r, ink.g, ink.b, workspacePill.occupied ? 1.0 : 0.45)
 
         readonly property bool occupied: info.occupied
+        // A gap sets visiting workspaces (from an unplugged monitor) apart.
+        Layout.leftMargin: firstGuest && !root.vertical ? Style.space(6) : 0
+        Layout.topMargin: firstGuest && root.vertical ? Style.space(6) : 0
         // Uniform tiles: every workspace takes the same slot whether or not it
         // has an app icon, so the bar keeps its rhythm and never reflows as
         // windows open and close.
@@ -567,7 +629,7 @@ BarWidget {
         cursorShape: Qt.PointingHandCursor
         onEntered: {
           root.closeWorkspacePreview()
-          if (root.bar) root.bar.showTooltip(launcherButton, "Nordstart")
+          if (root.bar) root.bar.showTooltip(launcherButton, strings.t("launcher.tooltip"))
           if (root.hoverOpen) launcherOpenTimer.restart()
         }
         onExited: {
@@ -785,9 +847,11 @@ BarWidget {
           textFormat: Text.PlainText
           Layout.fillWidth: true
           text: {
-            var slot = Model.workspaceSlotOf(root.previewWorkspaceId)
+            var slot = Commons.I18n.formatNumber(Model.workspaceSlotOf(root.previewWorkspaceId))
             var name = Model.workspaceName(root.workspaceNames, root.previewWorkspaceId)
-            return name ? (slot + "  " + name) : ("Workspace " + slot)
+            return name
+              ? strings.t("preview.workspaceNamed").arg(slot).arg(name)
+              : strings.t("preview.workspace").arg(slot)
           }
           color: Color.foreground
           font.family: Style.font.family
@@ -797,7 +861,7 @@ BarWidget {
 
         Text {
           textFormat: Text.PlainText
-          text: root.previewWindows.length + (root.previewWindows.length === 1 ? " window" : " windows")
+          text: strings.tn("preview.windows", root.previewWindows.length).arg(Commons.I18n.formatNumber(root.previewWindows.length))
           color: Color.foreground
           opacity: 0.55
           font.family: Style.font.family
@@ -830,13 +894,14 @@ BarWidget {
       }
 
       Text {
+        textFormat: Text.PlainText
         Layout.fillWidth: true
         // Sized as one window row so the padding below can treat the empty
         // state as a single row and keep the card height constant.
         Layout.preferredHeight: Style.space(42)
         verticalAlignment: Text.AlignVCenter
         visible: root.previewWindows.length === 0
-        text: "No windows open"
+        text: strings.t("preview.empty")
         color: Color.foreground
         opacity: 0.6
         font.family: Style.font.family
@@ -875,7 +940,7 @@ BarWidget {
               Text {
                 textFormat: Text.PlainText
                 Layout.fillWidth: true
-                text: Model.toplevelTitle(windowRow.modelData) || "Untitled window"
+                text: Model.toplevelTitle(windowRow.modelData) || strings.t("preview.untitledWindow")
                 color: Color.foreground
                 font.family: Style.font.family
                 font.pixelSize: Style.font.body
@@ -905,9 +970,13 @@ BarWidget {
           MouseArea {
             id: windowHover
             anchors.fill: parent
+            acceptedButtons: Qt.LeftButton | Qt.MiddleButton
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
-            onClicked: root.focusWindow(windowRow.modelData)
+            onClicked: function(mouse) {
+              if (mouse.button === Qt.MiddleButton) root.closeWindow(windowRow.modelData)
+              else root.focusWindow(windowRow.modelData)
+            }
           }
         }
       }

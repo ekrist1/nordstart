@@ -6,6 +6,7 @@ import Quickshell.Io
 import Quickshell.Hyprland
 import Quickshell.Wayland
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "NordstartModel.js" as Model
 import "StoreModel.js" as Store
@@ -105,8 +106,14 @@ Panel {
   property bool searchPending: false
   property int searchRevision: 0
   property bool storeSearching: false
+  property double lastStoreBadgeCheckMs: 0
   property int spinnerFrame: 0
   readonly property var spinnerFrames: ["\u280B", "\u2819", "\u2839", "\u2838", "\u283C", "\u2834", "\u2826", "\u2827", "\u2807", "\u280F"]
+
+  Commons.Translations {
+    id: strings
+    directory: Qt.resolvedUrl("i18n")
+  }
 
   readonly property int workspaceColumns: 3
   readonly property int workspaceRowHeight: Style.space(36)
@@ -116,7 +123,8 @@ Panel {
   readonly property int sidebarWidth: showWorkspacePreview ? Style.space(260) : Style.space(156)
   readonly property int previewHeight: Style.space(148)
   readonly property int paneMinHeight: Style.space(248)
-  readonly property var hostAppLibrary: bar && bar.shell ? bar.shell.appLibrary : null
+  readonly property var hostAppLibrary: (bar && bar.shell ? bar.shell.appLibrary : null)
+    || (hostWidget && hostWidget.appLibrary ? hostWidget.appLibrary : null)
   readonly property var appLibrary: hostAppLibrary || localAppLibrary
 
   LocalAppLibrary {
@@ -191,7 +199,8 @@ Panel {
   readonly property bool browsingHelp: root.view === "help"
   // Views where typing a letter in search-first mode means "search apps" —
   // the ones with no list of their own to filter.
-  readonly property string escHint: root.view === root.entryView ? "esc \u2192 close" : "esc \u2192 workspaces"
+  readonly property string escHint: root.view === root.entryView
+    ? strings.t("panel.escClose") : strings.t("panel.escWorkspaces")
   readonly property bool typeToSearchView: root.view === "workspaces" || root.browsingOverview || root.browsingHelp
   // Every full-width view hides the workspace grid and the workspace-only
   // footer. Defined as the complement of the grid rather than a union of named
@@ -280,7 +289,7 @@ Panel {
     root.resetToWorkspaces()
     if (root.appLibrary && typeof root.appLibrary.refreshIcons === "function")
       root.appLibrary.refreshIcons()
-    if (root.storeEnabled) root.refreshStore()
+    if (root.storeEnabled) root.refreshStoreBadge()
     root.openInto(view || "workspaces", query || "")
     root.controller.show()
     Qt.callLater(function() {
@@ -444,8 +453,20 @@ Panel {
   // `usingLua` has to fall to lua, which is what Omarchy ships.
   readonly property bool hyprlandUsesLua: Hyprland.usingLua !== false
 
-  function dispatchMoveWindow(target, follow) {
-    dispatchRaw(Model.moveWindowDispatch(target, follow, root.hyprlandUsesLua))
+  function dispatchMoveWindow(target, follow, address) {
+    dispatchRaw(Model.moveWindowDispatch(target, follow, root.hyprlandUsesLua, address))
+  }
+
+  function closeWindowAddress(address) {
+    var request = Model.closeWindowDispatch(address, root.hyprlandUsesLua)
+    if (!request) return
+    dispatchRaw(request)
+    Hyprland.refreshToplevels()
+  }
+
+  function closeCurrentWindow() {
+    if (!root.browsingWindows || !root.windowCurrentRow) return
+    root.closeWindowAddress(root.windowCurrentRow.address)
   }
 
   function dispatchToggleScratchpad() {
@@ -893,10 +914,8 @@ Panel {
     var resolved = target.indexOf("special:") === 0
       ? target
       : String(root.actualWorkspaceId(parseInt(target, 10)))
-    // Focus first, then move: the lua dispatcher moves the *focused* window,
-    // and whether it accepts a `window =` selector is unverified.
-    if (address) root.focusWindowAddress(address)
-    root.dispatchMoveWindow(resolved, root.moveFollowsWindow)
+    // Direct window selector avoids focusing the target window first.
+    root.dispatchMoveWindow(resolved, root.moveFollowsWindow, address)
     if (root.moveFollowsWindow && resolved.indexOf("special:") !== 0)
       root.dispatchWorkspace(parseInt(resolved, 10))
     root.close()
@@ -1037,7 +1056,7 @@ Panel {
     if (!row || !row.kind) return
     if (row.kind === "calc" || row.kind === "convert") {
       Util.execArgv(["wl-copy", "--", String(row.value)])
-      Util.execArgv(["notify-send", "-t", "2000", "Copied to clipboard", String(row.value)])
+      Util.execArgv(["notify-send", "-t", "2000", strings.t("search.copied"), String(row.value)])
     } else if (row.kind === "file" && row.path) {
       Util.execArgv(["uwsm-app", "--", "xdg-open", String(row.path)])
     } else if (row.kind === "web" && row.url) {
@@ -1080,11 +1099,8 @@ Panel {
     if (!address || !(slot >= 1 && slot <= root.workspaceCount)) return
     if (slot === root.dragSourceWorkspace) return
     var target = root.actualWorkspaceId(slot)
-    var home = Hyprland.focusedWorkspace ? Hyprland.focusedWorkspace.id : 0
-    root.focusWindowAddress(address)
-    root.dispatchMoveWindow(String(target), false)
+    root.dispatchMoveWindow(String(target), root.moveFollowsWindow, address)
     if (root.moveFollowsWindow) root.dispatchWorkspace(target)
-    else if (home > 0) root.dispatchWorkspace(home)
     Hyprland.refreshWorkspaces()
     Hyprland.refreshToplevels()
   }
@@ -1133,8 +1149,20 @@ Panel {
     else Util.execDetached(command.command)
   }
 
+  // Full refresh when entering the store view.
   function refreshStore() {
     root.evaluateStoreGuards()
+    root.lastStoreBadgeCheckMs = Date.now()
+    if (!updateProc.running) updateProc.running = true
+    if (!pluginListProc.running) pluginListProc.running = true
+  }
+
+  // Lightweight badge refresh on launcher open, throttled to every 5 minutes
+  // so routine workspace switches do not spawn store subprocesses.
+  function refreshStoreBadge() {
+    var now = Date.now()
+    if (root.lastStoreBadgeCheckMs > 0 && (now - root.lastStoreBadgeCheckMs) < 5 * 60 * 1000) return
+    root.lastStoreBadgeCheckMs = now
     if (!updateProc.running) updateProc.running = true
     if (!pluginListProc.running) pluginListProc.running = true
   }
@@ -1357,7 +1385,7 @@ Panel {
     printErrors: false
     onLoaded: {
       root.storeDefaultItems = Store.parseMenuJsonc(text())
-      if (root.opened) root.evaluateStoreGuards()
+      if (root.opened && root.browsingStore) root.evaluateStoreGuards()
     }
     onLoadFailed: root.storeDefaultItems = []
     onFileChanged: reload()
@@ -1371,7 +1399,7 @@ Panel {
     printErrors: false
     onLoaded: {
       root.storeUserItems = Store.parseMenuJsonc(text())
-      if (root.opened) root.evaluateStoreGuards()
+      if (root.opened && root.browsingStore) root.evaluateStoreGuards()
     }
     onLoadFailed: root.storeUserItems = []
     onFileChanged: reload()
@@ -1448,15 +1476,23 @@ Panel {
       anchors.fill: parent
       blocked: searchInput.activeFocus
       onMoveRequested: function(dx, dy) { root.moveCursor(dx, dy) }
-      onActivateRequested: root.activateCursor()
+      onActivateRequested: function(modifiers) {
+        if ((modifiers & Qt.ShiftModifier) && !root.confirmingAny && !root.browsingStore && !root.browsingWindows) {
+          var app = root.currentApp()
+          if (app) { root.launchNewInstance(app); return }
+        }
+        root.activateCursor()
+      }
       onCloseRequested: root.handleEscape()
       onTabRequested: function(direction) {
         if (root.sessionDialogKey(Qt.Key_Tab, direction < 0 ? Qt.ShiftModifier : 0)) return
         root.switchPanel(direction)
       }
-      // PanelKeyCatcher already maps x/X to deleteRequested; it was simply
-      // never connected before.
-      onDeleteRequested: root.requestStoreUninstall()
+      // PanelKeyCatcher maps x/X and Delete to deleteRequested.
+      onDeleteRequested: {
+        if (root.browsingStore) root.requestStoreUninstall()
+        else if (root.browsingWindows) root.closeCurrentWindow()
+      }
       // The letters live in Model.PANEL_KEYS, shared with search-first mode's
       // Ctrl+letter and the `?` sheet; tests/source-lint.test.js checks it.
       onTextKey: function(t) {
@@ -1512,7 +1548,8 @@ Panel {
             spacing: Style.space(14)
 
             Text {
-              text: "Workspaces"
+              textFormat: Text.PlainText
+              text: strings.t("panel.workspaces")
               color: root.contentForeground
               font.family: root.contentFontFamily
               font.pixelSize: Style.font.title
@@ -1727,7 +1764,8 @@ Panel {
                 }
 
                 Text {
-                  text: "scratchpad"
+                  textFormat: Text.PlainText
+                  text: strings.t("panel.scratchpad")
                   color: scratchpadChip.filled ? root.contentForeground : root.dimForeground
                   font.family: root.contentFontFamily
                   font.pixelSize: Style.font.body
@@ -1808,9 +1846,10 @@ Panel {
               }
 
               Text {
+                textFormat: Text.PlainText
                 visible: !root.workspaceIsOccupied(root.focusWorkspaceId)
                 anchors.centerIn: parent
-                text: "empty"
+                text: strings.t("panel.empty")
                 color: root.dimForeground
                 font.family: root.contentFontFamily
                 font.pixelSize: Style.font.subtitle
@@ -1840,7 +1879,8 @@ Panel {
             }
 
             Text {
-              text: "Pinned apps"
+              textFormat: Text.PlainText
+              text: strings.t("panel.pinnedApps")
               color: root.contentForeground
               font.family: root.contentFontFamily
               font.pixelSize: Style.font.title
@@ -1923,9 +1963,10 @@ Panel {
               }
 
               Text {
+                textFormat: Text.PlainText
                 visible: root.pinned.length === 0
                 width: parent.width
-                text: "No pinned apps"
+                text: strings.t("panel.noPinnedApps")
                 color: root.dimForeground
                 font.family: root.contentFontFamily
                 font.pixelSize: Style.font.bodySmall
@@ -1945,8 +1986,9 @@ Panel {
               Row {
                 width: parent.width
                 Text {
+                  textFormat: Text.PlainText
                   width: parent.width - escHint.implicitWidth
-                  text: "All apps"
+                  text: strings.t("panel.allApps")
                   color: root.contentForeground
                   font.family: root.contentFontFamily
                   font.pixelSize: Style.font.title
@@ -2090,8 +2132,9 @@ Panel {
 
                     Text {
                       id: pinLabel
+                      textFormat: Text.PlainText
                       visible: !appRow.isExtra && (appRow.modelData.pinned || appRow.selected || appMouse.containsMouse)
-                      text: appRow.modelData.pinned ? "unpin" : "pin"
+                      text: appRow.modelData.pinned ? strings.t("panel.unpin") : strings.t("panel.pin")
                       color: pinMouse.containsMouse ? root.contentForeground : root.dimForeground
                       font.family: root.contentFontFamily
                       font.pixelSize: Style.font.bodySmall
@@ -2124,11 +2167,12 @@ Panel {
                 }
 
                 Text {
+                  textFormat: Text.PlainText
                   visible: appsList.count === 0
                   anchors.left: parent.left
                   anchors.top: parent.top
                   anchors.margins: Style.space(8)
-                  text: root.searchQuery ? "No matching apps" : "No apps"
+                  text: root.searchQuery ? strings.t("panel.noMatchingApps") : strings.t("panel.noApps")
                   color: root.dimForeground
                   font.family: root.contentFontFamily
                   font.pixelSize: Style.font.bodySmall
@@ -2146,8 +2190,9 @@ Panel {
               Row {
                 width: parent.width
                 Text {
+                  textFormat: Text.PlainText
                   width: parent.width - windowsEscHint.implicitWidth
-                  text: "All windows"
+                  text: strings.t("panel.allWindows")
                   color: root.contentForeground
                   font.family: root.contentFontFamily
                   font.pixelSize: Style.font.title
@@ -2293,11 +2338,16 @@ Panel {
                   MouseArea {
                     id: windowMouse
                     anchors.fill: parent
+                    acceptedButtons: Qt.LeftButton | Qt.MiddleButton
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
                     onEntered: root.windowCursor = windowRow.index
                     onClicked: function(mouse) {
                       root.windowCursor = windowRow.index
+                      if (mouse.button === Qt.MiddleButton) {
+                        root.closeWindowAddress(windowRow.modelData.address)
+                        return
+                      }
                       // Shift+click arms the move instead of jumping to it —
                       // the mouse can see modifiers even though the key
                       // catcher cannot.
@@ -2308,11 +2358,12 @@ Panel {
                 }
 
                 Text {
+                  textFormat: Text.PlainText
                   visible: windowsList.count === 0
                   anchors.left: parent.left
                   anchors.top: parent.top
                   anchors.margins: Style.space(8)
-                  text: root.searchQuery ? "No matching windows" : "No open windows"
+                  text: root.searchQuery ? strings.t("panel.noMatchingWindows") : strings.t("panel.noOpenWindows")
                   color: root.dimForeground
                   font.family: root.contentFontFamily
                   font.pixelSize: Style.font.bodySmall
@@ -2329,15 +2380,17 @@ Panel {
               Row {
                 width: parent.width
                 Text {
+                  textFormat: Text.PlainText
                   width: parent.width - overviewEscHint.implicitWidth
-                  text: "Overview"
+                  text: strings.t("panel.overview")
                   color: root.contentForeground
                   font.family: root.contentFontFamily
                   font.pixelSize: Style.font.title
                 }
                 Text {
                   id: overviewEscHint
-                  text: "drag an icon to move a window \u00b7 " + root.escHint
+                  textFormat: Text.PlainText
+                  text: strings.t("panel.overviewHint").arg(root.escHint)
                   color: root.dimForeground
                   font.family: root.contentFontFamily
                   font.pixelSize: Style.font.bodySmall
@@ -2409,9 +2462,10 @@ Panel {
                       }
 
                       Text {
+                        textFormat: Text.PlainText
                         visible: !overviewCapture.hasContent
                         anchors.centerIn: parent
-                        text: overviewTile.occupied ? "" : "empty"
+                        text: overviewTile.occupied ? "" : strings.t("panel.empty")
                         color: root.dimForeground
                         font.family: root.contentFontFamily
                         font.pixelSize: Style.font.subtitle
@@ -2511,14 +2565,16 @@ Panel {
               Row {
                 width: parent.width
                 Text {
+                  textFormat: Text.PlainText
                   width: parent.width - helpEscHint.implicitWidth
-                  text: "Keyboard shortcuts"
+                  text: strings.t("panel.shortcuts")
                   color: root.contentForeground
                   font.family: root.contentFontFamily
                   font.pixelSize: Style.font.title
                 }
                 Text {
                   id: helpEscHint
+                  textFormat: Text.PlainText
                   text: root.escHint
                   color: root.dimForeground
                   font.family: root.contentFontFamily
@@ -2528,11 +2584,12 @@ Panel {
               }
 
               Text {
+                textFormat: Text.PlainText
                 width: parent.width
                 wrapMode: Text.WordWrap
                 text: root.searchFirst
-                  ? "Search first: just type to search. Actions are Ctrl+letter. Keyboard mode is in the Nordstart settings."
-                  : "Shortcuts first: single letters are actions; q or / starts a search. Keyboard mode is in the Nordstart settings."
+                  ? strings.t("panel.shortcutsSearchFirst")
+                  : strings.t("panel.shortcutsShortcutsFirst")
                 color: root.dimForeground
                 font.family: root.contentFontFamily
                 font.pixelSize: Style.font.bodySmall
@@ -2588,8 +2645,9 @@ Panel {
                 spacing: Style.space(8)
 
                 Text {
+                  textFormat: Text.PlainText
                   width: parent.width - storeEscHint.implicitWidth - storeSearchingRow.width - parent.spacing * 2
-                  text: "App store"
+                  text: strings.t("panel.appStore")
                   color: root.contentForeground
                   font.family: root.contentFontFamily
                   font.pixelSize: Style.font.title
@@ -2604,6 +2662,7 @@ Panel {
                   anchors.verticalCenter: parent.verticalCenter
 
                   Text {
+                    textFormat: Text.PlainText
                     text: root.spinnerFrames[root.spinnerFrame]
                     color: Color.accent
                     font.family: root.contentFontFamily
@@ -2611,7 +2670,8 @@ Panel {
                   }
 
                   Text {
-                    text: root.pluginsChecking ? "checking plugins..." : "searching..."
+                    textFormat: Text.PlainText
+                    text: root.pluginsChecking ? strings.t("panel.checkingPlugins") : strings.t("panel.searching")
                     color: root.dimForeground
                     font.family: root.contentFontFamily
                     font.pixelSize: Style.font.bodySmall
@@ -2739,15 +2799,15 @@ Panel {
                       anchors.rightMargin: Style.space(8)
                       text: {
                         var row = storeRow.modelData
-                        if (row.kind === "update") return row.detail || "update"
+                        if (row.kind === "update") return row.detail || strings.t("store.update")
                         // Plugins carry their own status text: "update - 2
                         // commits", "up to date", "local checkout", ...
                         if (row.kind === "plugin") return row.detail
                         // Action rows say what they do; "install" is wrong for
                         // both halves of the web-app pair.
                         if (row.actionLabel) return row.actionLabel
-                        if (row.state === "installed") return storeRow.selected && Store.storeCanUninstall(row) ? "x uninstall" : "installed"
-                        return "install"
+                        if (row.state === "installed") return storeRow.selected && Store.storeCanUninstall(row) ? strings.t("store.uninstallHint") : strings.t("store.installed")
+                        return strings.t("store.install")
                       }
                       color: {
                         var row = storeRow.modelData
@@ -2775,11 +2835,12 @@ Panel {
                 }
 
                 Text {
+                  textFormat: Text.PlainText
                   visible: storeList.count === 0
                   anchors.left: parent.left
                   anchors.top: parent.top
                   anchors.margins: Style.space(8)
-                  text: root.searchQuery ? "No matching apps or packages" : "Catalog unavailable"
+                  text: root.searchQuery ? strings.t("panel.noMatchingStore") : strings.t("panel.catalogUnavailable")
                   color: root.dimForeground
                   font.family: root.contentFontFamily
                   font.pixelSize: Style.font.bodySmall
@@ -2840,7 +2901,7 @@ Panel {
 
               Item {
                 id: searchHit
-                width: Style.space(200)
+                width: Math.max(Style.space(120), Math.min(Style.space(200), footer.width - rightFooter.width - Style.space(16)))
                 height: parent.height
 
                 Row {
@@ -2952,10 +3013,11 @@ Panel {
                         return
                       }
                       // With nothing typed there is no caret to move, so
-                      // left/right walk the grid like h/l do.
-                      if ((event.key === Qt.Key_Left || event.key === Qt.Key_Right) && empty
+                      // left/right walk the grid like h/l do (RTL-aware).
+                      var navKey = Util.readingKey(event)
+                      if ((navKey === Qt.Key_Left || navKey === Qt.Key_Right) && empty
                           && root.searchFirst && root.typeToSearchView) {
-                        root.moveCursor(event.key === Qt.Key_Right ? 1 : -1, 0)
+                        root.moveCursor(navKey === Qt.Key_Right ? 1 : -1, 0)
                         event.accepted = true
                         return
                       }
@@ -3006,10 +3068,17 @@ Panel {
                         // is Ctrl+letter in this field. Shortcuts-first keeps
                         // the three it always had, so Ctrl+A still selects all.
                         if (!root.searchFirst && letter !== "m" && letter !== "n" && letter !== "p") return
-                        if (letter === "x" && root.browsingStore) {
-                          root.requestStoreUninstall()
-                          event.accepted = true
-                          return
+                        if (letter === "x") {
+                          if (root.browsingStore) {
+                            root.requestStoreUninstall()
+                            event.accepted = true
+                            return
+                          }
+                          if (root.browsingWindows) {
+                            root.closeCurrentWindow()
+                            event.accepted = true
+                            return
+                          }
                         }
                         if (root.runPanelAction(Model.panelKeyAction(letter, true))) event.accepted = true
                       }
@@ -3082,9 +3151,12 @@ Panel {
                   }
 
                   Text {
+                    textFormat: Text.PlainText
                     // The count used to sit beside this as its own label; it is
                     // the same destination, and the footer needed the room.
-                    text: root.installedAppCount > 0 ? root.installedAppCount + " apps" : "all apps"
+                    text: root.installedAppCount > 0
+                      ? strings.tn("footer.appsCount", root.installedAppCount).arg(Commons.I18n.formatNumber(root.installedAppCount))
+                      : strings.t("footer.allApps")
                     color: allAppsMouse.containsMouse ? root.contentForeground : root.dimForeground
                     font.family: root.contentFontFamily
                     font.pixelSize: Style.font.bodySmall
@@ -3118,7 +3190,8 @@ Panel {
                   }
 
                   Text {
-                    text: "windows"
+                    textFormat: Text.PlainText
+                    text: strings.t("footer.windows")
                     color: windowsFooterMouse.containsMouse ? root.contentForeground : root.dimForeground
                     font.family: root.contentFontFamily
                     font.pixelSize: Style.font.bodySmall
@@ -3152,7 +3225,8 @@ Panel {
                   }
 
                   Text {
-                    text: "overview"
+                    textFormat: Text.PlainText
+                    text: strings.t("footer.overview")
                     color: overviewFooterMouse.containsMouse ? root.contentForeground : root.dimForeground
                     font.family: root.contentFontFamily
                     font.pixelSize: Style.font.bodySmall
@@ -3186,7 +3260,8 @@ Panel {
                   }
 
                   Text {
-                    text: (root.updateCount > 0 || root.pluginsBehind > 0) ? "store \u2022" : "store"
+                    textFormat: Text.PlainText
+                    text: (root.updateCount > 0 || root.pluginsBehind > 0) ? strings.t("footer.storeBadge") : strings.t("footer.store")
                     color: storeFooterMouse.containsMouse ? root.contentForeground : root.dimForeground
                     font.family: root.contentFontFamily
                     font.pixelSize: Style.font.bodySmall
@@ -3228,7 +3303,7 @@ Panel {
 
               SessionButton {
                 glyph: "?"
-                label: "Shortcuts"
+                label: strings.t("footer.shortcuts")
                 onActivated: root.runPanelAction("help")
               }
 
@@ -3241,18 +3316,30 @@ Panel {
               }
 
               SessionButton {
+                glyph: "󰌾"
+                label: strings.t("session.lock")
+                onActivated: root.requestSession("lock")
+              }
+              SessionButton {
+                glyph: "󰒲"
+                label: strings.t("session.suspend")
+                onActivated: root.requestSession("suspend")
+              }
+              SessionButton {
                 glyph: "󰍃"
-                label: "Log out"
+                label: strings.t("session.logout")
                 onActivated: root.requestSession("logout")
               }
               SessionButton {
                 glyph: "󰜉"
-                label: "Reboot"
-                onActivated: root.requestSession("reboot")
+                label: strings.t("session.rebootHint")
+                onActivated: function(mods) {
+                  root.requestSession((mods & Qt.AltModifier) ? "firmware" : "reboot")
+                }
               }
               SessionButton {
                 glyph: "󰐥"
-                label: "Power off"
+                label: strings.t("session.shutdown")
                 danger: true
                 onActivated: root.requestSession("shutdown")
               }
@@ -3450,7 +3537,7 @@ Panel {
     property string label: ""
     property bool danger: false
     property bool muted: false
-    signal activated()
+    signal activated(int modifiers)
 
     readonly property bool hot: area.containsMouse
     readonly property color ink: btn.hot && btn.danger
@@ -3503,7 +3590,7 @@ Panel {
       anchors.fill: parent
       hoverEnabled: true
       cursorShape: Qt.PointingHandCursor
-      onClicked: btn.activated()
+      onClicked: function(mouse) { btn.activated(mouse.modifiers) }
     }
   }
 }

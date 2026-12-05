@@ -225,15 +225,42 @@ function storeCatalog(defaultItems, userItems) {
 
 // ------------------------------------------------------------------ guards
 
-// Ported from Omarchy's own menu plugin. The point is that one `pacman -Qq`
-// snapshot (plus the provides table) answers every row, so checking sixty apps
-// costs one subprocess instead of sixty.
-function guardHelpers() {
-  return 'declare -A __omarchy_pkgs=()\n'
-    + 'mapfile -t __omarchy_pkg_names < <({ pacman -Qq; LC_ALL=C pacman -Qi'
+// Ported from Omarchy 4.6's MenuModel.js. Shares the package-list snapshot in
+// $XDG_RUNTIME_DIR/omarchy-menu-packages keyed on pacman's local DB stat, so
+// repeated guard runs avoid re-invoking `pacman -Qi` until packages change.
+function guardPackageSnapshot() {
+  var build = '{ set -o pipefail; pacman -Qq && LC_ALL=C pacman -Qi'
     + " | awk '/^[A-Za-z]/ { provides = ($0 ~ /^Provides/); sub(/^[^:]*: /, \"\") }"
     + ' provides && $0 != "None" { n = split($0, p, " ");'
-    + ' for (i = 1; i <= n; i++) { sub(/[<>=].*/, "", p[i]); print p[i] } }\'; } 2>/dev/null)\n'
+    + ' for (i = 1; i <= n; i++) { sub(/[<>=].*/, "", p[i]); print p[i] } }\' && echo /; } 2>/dev/null'
+  var stamp = 'stat -c "%d:%i:%.9Y:%.9Z" -- "$__omarchy_pkg_db/local" 2>/dev/null'
+
+  return '__omarchy_pkg_db=${OMARCHY_PACMAN_DB_PATH:-$(pacman-conf DBPath 2>/dev/null)} || __omarchy_pkg_db=""\n'
+    + '__omarchy_pkg_db=${__omarchy_pkg_db%/}\n'
+    + '__omarchy_pkg_cache=${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/omarchy-menu-packages}\n'
+    + '__omarchy_pkg_stamp=""\n'
+    + '[[ -z $__omarchy_pkg_db ]] || __omarchy_pkg_stamp=$(' + stamp + ') || __omarchy_pkg_stamp=""\n'
+    + '__omarchy_pkg_names=()\n'
+    + 'if [[ -n $__omarchy_pkg_cache && -n $__omarchy_pkg_stamp ]]'
+    + ' && { IFS= read -r __omarchy_pkg_line && [[ $__omarchy_pkg_line == "$__omarchy_pkg_stamp" ]]'
+    + ' && mapfile -t __omarchy_pkg_names; } 2>/dev/null <"$__omarchy_pkg_cache"; then :\n'
+    + 'else\n'
+    + '  __omarchy_pkg_names=()\n'
+    + '  [[ ! -e $__omarchy_pkg_db/db.lck ]] || __omarchy_pkg_stamp=""\n'
+    + '  mapfile -t __omarchy_pkg_names < <(' + build + ')\n'
+    + '  if ((${#__omarchy_pkg_names[@]})) && [[ ${__omarchy_pkg_names[-1]} == "/" ]]; then unset "__omarchy_pkg_names[-1]"; else __omarchy_pkg_stamp=""; fi\n'
+    + '  if [[ -n $__omarchy_pkg_cache && -n $__omarchy_pkg_stamp && ! -e $__omarchy_pkg_db/db.lck ]]'
+    + ' && [[ $(' + stamp + ') == "$__omarchy_pkg_stamp" ]]; then\n'
+    + '    { printf "%s\\n" "$__omarchy_pkg_stamp" "${__omarchy_pkg_names[@]}" >"$__omarchy_pkg_cache.$$"'
+    + ' && mv -f -- "$__omarchy_pkg_cache.$$" "$__omarchy_pkg_cache"; } 2>/dev/null'
+    + ' || rm -f -- "$__omarchy_pkg_cache.$$" 2>/dev/null || :\n'
+    + '  fi\n'
+    + 'fi\n'
+}
+
+function guardHelpers() {
+  return 'declare -A __omarchy_pkgs=()\n'
+    + guardPackageSnapshot()
     + 'for __omarchy_pkg in "${__omarchy_pkg_names[@]}"; do __omarchy_pkgs[$__omarchy_pkg]=1; done\n'
     + '__omarchy_pkg_has() { [[ -n ${__omarchy_pkgs[$1]-} ]] && return 0; '
     + '[[ $1 == *[\\<\\>=]* ]] && { pacman -Q "$1" &>/dev/null; return; }; return 1; }\n'
@@ -763,14 +790,13 @@ function storeCommand(row, kind) {
 
   if (row.kind === "plugin") {
     // Only a repo that has actually moved is actionable; a local checkout or a
-    // failed check has nothing to apply.
+    // failed check has nothing to apply. Omarchy 4.6's omarchy-plugin-update
+    // ends in `omarchy-shell shell reloadPlugins`, which clears Qt's component
+    // cache and reloads plugins without restarting the whole shell.
     if (row.state !== "behind" || !isSafePluginId(row.pluginId)) return null
-    // omarchy-plugin-update ends in `rescanPlugins`, which reloads the plugin
-    // entry but leaves the QML engine on its cached compilation — the updated
-    // code would not actually run. Restarting is what applies it.
     return {
       mode: "argv",
-      argv: [TERMINAL_WRAPPER, "omarchy-plugin-update " + row.pluginId + " && omarchy-restart-shell"]
+      argv: [TERMINAL_WRAPPER, "omarchy-plugin-update " + row.pluginId]
     }
   }
 
