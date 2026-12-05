@@ -31,14 +31,25 @@ BarWidget {
   readonly property bool launcherVisible: showLauncherButton || !pillsVisible
   readonly property bool hyprlandUsesLua: Hyprland.usingLua !== false
   readonly property int focusedWorkspaceId: Hyprland.focusedWorkspace ? Hyprland.focusedWorkspace.id : 1
+  readonly property var monitor: root.barScreen ? Hyprland.monitorFor(root.barScreen) : Hyprland.focusedMonitor
+  readonly property string monitorName: root.monitor ? root.monitor.name : ""
+  property var monitorBlocks: ({})
+  readonly property int activeWorkspaceId: root.monitor && root.monitor.activeWorkspace
+    ? root.monitor.activeWorkspace.id : root.focusedWorkspaceId
+  readonly property int workspaceBlock: {
+    var block = root.monitorBlocks[root.monitorName]
+    if (block !== undefined) return block
+    return root.activeWorkspaceId > 0 ? Model.workspaceBlockOf(root.activeWorkspaceId) : 0
+  }
   readonly property var visibleWorkspaceIds: {
     var _ = Hyprland.workspaces.values
     var __ = Hyprland.focusedWorkspace
     return Model.workspaceBarIds(root.workspaceCount, Hyprland.workspaces,
-                                 root.focusedWorkspaceId, root.workspaceBarVisibility)
+                                 root.activeWorkspaceId, root.workspaceBarVisibility, root.workspaceBlock)
   }
   readonly property bool opened: panelLoader.item ? panelLoader.item.opened === true : false
   readonly property bool popoutSwitchClosing: panelLoader.item ? panelLoader.item.popoutSwitchClosing === true : false
+  readonly property Item openPanelIndicatorItem: launcherButton
   readonly property real openPanelIndicatorWidth: launcherButton.width
   readonly property real openPanelIndicatorHeight: Math.max(Style.space(10), Math.round(Style.bar.iconSlot * 0.55))
 
@@ -119,11 +130,9 @@ BarWidget {
 
   function focusWorkspace(id) {
     closeWorkspacePreview()
-    var n = Math.trunc(Number(id))
-    if (!(n > 0)) return
-    Hyprland.dispatch(root.hyprlandUsesLua
-      ? ("hl.dsp.focus({ workspace = \"" + n + "\" })")
-      : ("workspace " + n))
+    var request = Model.focusWorkspaceDispatch(id, root.hyprlandUsesLua, root.workspaceBlock, root.monitorName)
+    if (!request) return
+    Hyprland.dispatch(request)
   }
 
   function focusWindow(top) {
@@ -209,10 +218,13 @@ BarWidget {
   }
 
   // For Ctrl/Super+arrow bindings: left/right walk 1..9 in a line, up/down
-  // jump a row of the 3x3 grid, next/prev wrap.
+  // jump a row of the 3x3 grid, next/prev wrap within the active monitor's block.
   function stepWorkspace(direction) {
-    var target = Model.gridNeighbor(root.focusedWorkspaceId, direction, root.workspaceCount, 3)
-    if (target !== root.focusedWorkspaceId) root.focusWorkspace(target)
+    var block = Model.workspaceBlockOf(root.focusedWorkspaceId)
+    var slot = Model.workspaceSlotOf(root.focusedWorkspaceId)
+    var targetSlot = Model.gridNeighbor(slot, direction, root.workspaceCount, 3)
+    var target = Model.workspaceIdForSlot(targetSlot, block)
+    if (target > 0 && target !== root.focusedWorkspaceId) root.focusWorkspace(target)
   }
 
   onFocusedWorkspaceIdChanged: {
@@ -222,7 +234,8 @@ BarWidget {
     // The launcher already shows the grid; the overlay would sit on top of it.
     if (root.opened) return
     var id = root.focusedWorkspaceId
-    if (!(id >= 1 && id <= root.workspaceCount)) return
+    var slot = Model.workspaceSlotOf(id)
+    if (!(slot >= 1 && slot <= root.workspaceCount)) return
     // One bar per monitor, one overlay each: only the monitor that switched.
     var monitor = Hyprland.focusedMonitor
     if (monitor && root.barScreen && monitor.name !== root.barScreen.name) return
@@ -230,6 +243,15 @@ BarWidget {
   }
 
   Component.onCompleted: root.lastFocusedWorkspaceId = root.focusedWorkspaceId
+
+  FileView {
+    path: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/omarchy/monitors/workspaces"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: root.monitorBlocks = Model.parseMonitorBlocks(text())
+    onLoadFailed: root.monitorBlocks = ({})
+  }
 
   Timer {
     interval: 1500
@@ -255,7 +277,7 @@ BarWidget {
       if (Math.abs(root.wheelAccumulated) < 120) return
       var step = root.wheelAccumulated < 0 ? 1 : -1
       root.wheelAccumulated = 0
-      var target = Model.adjacentBarWorkspace(root.visibleWorkspaceIds, root.focusedWorkspaceId, step)
+      var target = Model.adjacentBarWorkspace(root.visibleWorkspaceIds, root.activeWorkspaceId, step)
       if (target > 0) root.focusWorkspace(target)
     }
   }
@@ -290,7 +312,7 @@ BarWidget {
     }
   }
 
-  IpcHandler {
+  ShellIpc {
     target: "io.github.ekrist1.nordstart"
 
     function open(): void { root.open() }
@@ -346,8 +368,9 @@ BarWidget {
         id: workspacePill
         required property int modelData
         readonly property int workspaceId: modelData
+        readonly property int workspaceSlot: Model.workspaceSlotOf(workspaceId)
         readonly property var info: root.workspaceInfo(workspaceId)
-        readonly property bool focused: root.focusedWorkspaceId === workspaceId
+        readonly property bool focused: root.activeWorkspaceId === workspaceId
         readonly property string appIcon: root.workspaceIcon(workspaceId)
         readonly property bool hovered: pillMouse.containsMouse
         readonly property color ink: root.bar ? root.bar.barForeground : Color.foreground
@@ -388,7 +411,7 @@ BarWidget {
                       workspacePill.hovered ? 0.20 : (workspacePill.occupied ? 0.11 : 0.05))
 
           Behavior on color {
-            ColorAnimation { duration: 120; easing.type: Easing.OutCubic }
+            ColorAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic }
           }
 
           RowLayout {
@@ -397,14 +420,15 @@ BarWidget {
             spacing: Style.space(3)
 
             Text {
-              text: String(workspacePill.workspaceId)
+              textFormat: Text.PlainText
+              text: String(workspacePill.workspaceSlot)
               color: workspacePill.label
               font.family: Style.font.family
               font.pixelSize: Style.font.body
               horizontalAlignment: Text.AlignHCenter
 
               Behavior on color {
-                ColorAnimation { duration: 120; easing.type: Easing.OutCubic }
+                ColorAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic }
               }
             }
 
@@ -423,14 +447,15 @@ BarWidget {
             spacing: 0
 
             Text {
+              textFormat: Text.PlainText
               Layout.alignment: Qt.AlignHCenter
-              text: String(workspacePill.workspaceId)
+              text: String(workspacePill.workspaceSlot)
               color: workspacePill.label
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
 
               Behavior on color {
-                ColorAnimation { duration: 120; easing.type: Easing.OutCubic }
+                ColorAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic }
               }
             }
 
@@ -732,7 +757,7 @@ BarWidget {
       opacity: workspacePreview.open ? 1.0 : 0
 
       Behavior on opacity {
-        NumberAnimation { duration: 140; easing.type: Easing.OutCubic }
+        NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic }
       }
 
       HoverHandler { id: cardHover }
@@ -757,10 +782,12 @@ BarWidget {
         Layout.fillWidth: true
 
         Text {
+          textFormat: Text.PlainText
           Layout.fillWidth: true
           text: {
+            var slot = Model.workspaceSlotOf(root.previewWorkspaceId)
             var name = Model.workspaceName(root.workspaceNames, root.previewWorkspaceId)
-            return name ? (root.previewWorkspaceId + "  " + name) : ("Workspace " + root.previewWorkspaceId)
+            return name ? (slot + "  " + name) : ("Workspace " + slot)
           }
           color: Color.foreground
           font.family: Style.font.family
@@ -769,6 +796,7 @@ BarWidget {
         }
 
         Text {
+          textFormat: Text.PlainText
           text: root.previewWindows.length + (root.previewWindows.length === 1 ? " window" : " windows")
           color: Color.foreground
           opacity: 0.55
@@ -845,6 +873,7 @@ BarWidget {
               spacing: 0
 
               Text {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 text: Model.toplevelTitle(windowRow.modelData) || "Untitled window"
                 color: Color.foreground
@@ -855,6 +884,7 @@ BarWidget {
               }
 
               Text {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 text: Model.prettyClass(Model.toplevelClass(windowRow.modelData), root.appNames)
                 color: Color.foreground

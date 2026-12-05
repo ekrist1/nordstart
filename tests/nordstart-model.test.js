@@ -236,7 +236,9 @@ test("app list cursor clamps and session commands map", () => {
   assert.equal(Model.moveAppCursor(3, 2, 10), 5)
   assert.equal(Model.moveAppCursor(9, 1, 10), 9)
   assert.equal(Model.moveAppCursor(0, 1, 0), 0)
-  assert.equal(Model.sessionCommand("shutdown"), "omarchy-system-shutdown")
+  assert.equal(Model.sessionCommand("logout"), "omarchy-system logout")
+  assert.equal(Model.sessionCommand("reboot"), "omarchy-system reboot")
+  assert.equal(Model.sessionCommand("shutdown"), "omarchy-system shutdown")
   assert.equal(Model.sessionPrompt("shutdown"), "power off?")
   assert.equal(Model.sessionConfirmText("shutdown"), "Power off")
   assert.equal(Model.sessionNeedsConfirm("reboot"), true)
@@ -651,6 +653,7 @@ test("searchPlaceholder covers every view", () => {
 test("moveWindowDispatch builds both hyprland syntaxes", () => {
   assert.equal(Model.moveWindowDispatch("3", false, true), 'hl.dsp.window.move({ workspace = "3", follow = false })')
   assert.equal(Model.moveWindowDispatch("3", true, true), 'hl.dsp.window.move({ workspace = "3" })')
+  assert.equal(Model.moveWindowDispatch("12", false, true), 'hl.dsp.window.move({ workspace = "12", follow = false })')
   assert.equal(Model.moveWindowDispatch("3", false, false), "movetoworkspacesilent 3")
   assert.equal(Model.moveWindowDispatch("3", true, false), "movetoworkspace 3")
   assert.ok(Model.moveWindowDispatch("special:scratchpad", false, false).indexOf("special:scratchpad") > 0)
@@ -661,9 +664,36 @@ test("moveWindowDispatch refuses anything that is not a workspace", () => {
   // compositor. Refusing here is the only place it can be caught.
   assert.equal(Model.moveWindowDispatch("3; rm -rf /", false, false), "")
   assert.equal(Model.moveWindowDispatch("0", false, false), "")
-  assert.equal(Model.moveWindowDispatch("10", false, false), "")
+  assert.equal(Model.moveWindowDispatch("-1", false, false), "")
+  assert.equal(Model.moveWindowDispatch("abc", false, false), "")
   assert.equal(Model.moveWindowDispatch("", false, false), "")
   assert.equal(Model.moveWindowDispatch("special:has spaces", false, false), "")
+})
+
+test("monitor workspace blocks and dispatchers follow Omarchy 4.6 layout", () => {
+  const blocks = Model.parseMonitorBlocks("0\teDP-1\tBuilt-in\n1\tDP-2\tExternal\n2\t\tUnplugged\n")
+  assert.equal(blocks["eDP-1"], 0)
+  assert.equal(blocks["DP-2"], 1)
+  assert.equal(Object.keys(blocks).length, 2)
+
+  assert.equal(Model.workspaceBlockOf(1), 0)
+  assert.equal(Model.workspaceBlockOf(10), 0)
+  assert.equal(Model.workspaceBlockOf(11), 1)
+  assert.equal(Model.workspaceSlotOf(1), 1)
+  assert.equal(Model.workspaceSlotOf(13), 3)
+  assert.equal(Model.workspaceIdForSlot(3, 1), 13)
+  assert.equal(Model.workspaceIds(3, 1).join(","), "11,12,13")
+
+  const spaces = { values: [{ id: 12, toplevels: { values: [{ title: "code" }] } }, { id: 17, toplevels: { values: [{ title: "web" }] } }] }
+  assert.equal(Model.workspaceBarIds(9, spaces, 12, "First five and occupied", 1).join(","), "11,12,13,14,15,17")
+  assert.equal(Model.workspaceBarIds(9, spaces, 12, "Active and occupied", 1).join(","), "12,17")
+  assert.equal(Model.firstEmptyWorkspace(9, spaces, 1), 11)
+
+  assert.equal(Model.focusWorkspaceDispatch(13, true, 1, "DP-2"), 'o.workspaces.focus(3, "DP-2")')
+  assert.equal(Model.focusWorkspaceDispatch(13, true, 0, "eDP-1"), 'hl.dsp.focus({ workspace = "13" })')
+  assert.equal(Model.focusWorkspaceDispatch(13, false, 1, "DP-2"), "workspace 13")
+  assert.equal(Model.emptyWorkspaceDispatch(true), 'hl.dsp.focus({ workspace = "emptyn" })')
+  assert.equal(Model.emptyWorkspaceDispatch(false), "workspace emptyn")
 })
 
 test("toggleSpecialDispatch builds both syntaxes and refuses junk", () => {

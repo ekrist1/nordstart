@@ -535,3 +535,64 @@ test("a web-app row is findable by search and steps under the cursor", () => {
   const next = Store.storeMoveCursor(rows, header - 1, 1)
   assert.equal(rows[next].kind, "webapp-add", "the header is stepped over")
 })
+
+// -------------------------------------------------- Omarchy 4.6 disabled guards
+
+const MENU_46 = `{
+  "install.browser": {"icon":"","label":"Browser"},
+  "install.service": {"icon":"","label":"Service"},
+  "install.browser.firefox": {"icon":"","label":"Firefox","disabled":"omarchy-pkg-present firefox","action":"term 'omarchy-install-browser firefox'"},
+  "remove.browser.firefox": {"icon":"","label":"Firefox","when":"omarchy-pkg-present firefox","action":"term 'omarchy-remove-browser firefox'"},
+  "install.service.slack": {"icon":"","label":"Slack","when":"omarchy-region-global","disabled":"omarchy-pkg-present slack-desktop","action":"omarchy-install-and-launch Slack slack-desktop slack"},
+  "remove.service.slack": {"icon":"","label":"Slack","when":"omarchy-pkg-present slack-desktop","action":"term remove-slack"},
+  "install.service.dingtalk": {"icon":"","label":"DingTalk","when":"omarchy-hw-x86 && omarchy-region-cn","disabled":"omarchy-pkg-present dingtalk-bin","action":"omarchy-install-and-launch DingTalk dingtalk-bin dingtalk"},
+  "install.service.bitwarden": {"icon":"","label":"Bitwarden","disabled":"omarchy-pkg-present bitwarden","action":"omarchy-install-and-launch Bitwarden bitwarden bitwarden"}
+}`
+
+test("Omarchy 4.6 disabled guards extract packages, track installed state, and filter ineligible rows", () => {
+  const records = Store.storeCatalog(Store.parseMenuJsonc(MENU_46), [])
+  const byKey = {}
+  records.forEach((r) => (byKey[r.key] = r))
+
+  deepEq(byKey["browser.firefox"].packages, ["firefox"])
+  deepEq(byKey["service.slack"].packages, ["slack-desktop"])
+  deepEq(byKey["service.bitwarden"].packages, ["bitwarden"])
+
+  const script = Store.storeGuardScript(records)
+  assert.ok(script.includes("browser.firefox:d:1"))
+  assert.ok(script.includes("service.slack:i:1"))
+  assert.ok(script.includes("service.slack:d:1"))
+  assert.ok(script.includes("service.bitwarden:d:1"))
+
+  const guards = Store.parseStoreGuards([
+    "browser.firefox:d:1",
+    "browser.firefox:r:1",
+    "service.slack:i:1",
+    "service.slack:d:1",
+    "service.slack:r:1",
+    "service.dingtalk:i:0",
+    "service.dingtalk:d:0",
+    "service.bitwarden:d:1"
+  ].join("\n"))
+
+  // Even though slack's platform `when` is true, `disabled: true` means it is installed.
+  assert.equal(Store.storeState(byKey["service.slack"], guards), "installed")
+  assert.equal(Store.storeState(byKey["service.bitwarden"], guards), "installed")
+  assert.equal(Store.storeState(byKey["browser.firefox"], guards), "installed")
+  // Un-evaluated disabled guard must not fall back to platform `when` (installable).
+  assert.equal(Store.storeState(byKey["service.slack"], { "service.slack": { installable: true } }), "unknown")
+
+  const pkgs = Store.parsePacmanSearch("extra/firefox 130.0-1 [installed]\n    Browser\nextra/librewolf 130.0-1\n    Fork")
+  const result = Store.storeRows(records, guards, pkgs, { query: "" })
+  const keys = result.rows.filter((r) => r.kind === "app").map((r) => r.key)
+  assert.ok(keys.includes("service.slack"), "eligible global app is shown")
+  assert.ok(!keys.includes("service.dingtalk"), "ineligible region app is hidden instead of marked installed")
+
+  const slackRow = result.rows.find((r) => r.key === "service.slack")
+  assert.equal(slackRow.state, "installed")
+  assert.equal(Store.storeCanUninstall(slackRow), true)
+
+  const search = Store.storeRows(records, guards, pkgs, { query: "fire" })
+  assert.equal(search.packageCount, 1, "curated firefox from disabled: suppresses duplicate package row")
+  assert.equal(search.rows.find((r) => r.kind === "package").name, "librewolf")
+})

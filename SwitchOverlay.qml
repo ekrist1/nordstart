@@ -26,6 +26,8 @@ PanelWindow {
   readonly property int tileWidth: Style.space(52)
   readonly property int tileHeight: Style.space(40)
   readonly property int gap: Style.space(6)
+  readonly property int workspaceBlock: overlay.host && overlay.host.workspaceBlock !== undefined
+    ? overlay.host.workspaceBlock : 0
 
   visible: shown || card.opacity > 0
   color: "transparent"
@@ -64,10 +66,10 @@ PanelWindow {
     scale: overlay.shown ? 1 : 0.96
 
     Behavior on opacity {
-      NumberAnimation { duration: overlay.shown ? 90 : 200; easing.type: Easing.OutCubic }
+      NumberAnimation { duration: Style.duration(overlay.shown ? 90 : 200); easing.type: Easing.OutCubic }
     }
     Behavior on scale {
-      NumberAnimation { duration: 140; easing.type: Easing.OutCubic }
+      NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic }
     }
 
     Grid {
@@ -82,12 +84,13 @@ PanelWindow {
         Rectangle {
           id: tile
           required property int modelData
-          readonly property bool current: overlay.workspaceId === modelData
+          readonly property int actualId: Model.workspaceIdForSlot(modelData, overlay.workspaceBlock)
+          readonly property bool current: overlay.workspaceId === actualId
           readonly property bool occupied: {
             var _ = Hyprland.workspaces.values
-            return Model.workspaceOccupied(Model.workspaceById(Hyprland.workspaces, modelData))
+            return Model.workspaceOccupied(Model.workspaceById(Hyprland.workspaces, actualId))
           }
-          readonly property string icon: overlay.shown ? overlay.host.workspaceIcon(modelData) : ""
+          readonly property string icon: overlay.shown ? overlay.host.workspaceIcon(actualId) : ""
           readonly property color ink: tile.current
             ? (overlay.host.bar && overlay.host.bar.themeContrastForeground !== undefined
                 ? overlay.host.bar.themeContrastForeground : Color.background)
@@ -101,7 +104,7 @@ PanelWindow {
             : Qt.rgba(Color.foreground.r, Color.foreground.g, Color.foreground.b, tile.occupied ? 0.11 : 0.04)
 
           Behavior on color {
-            ColorAnimation { duration: 120; easing.type: Easing.OutCubic }
+            ColorAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic }
           }
 
           Row {
@@ -109,6 +112,7 @@ PanelWindow {
             spacing: Style.space(4)
 
             Text {
+              textFormat: Text.PlainText
               anchors.verticalCenter: parent.verticalCenter
               text: String(tile.modelData)
               color: tile.ink

@@ -380,10 +380,43 @@ function lookupEntry(id, desktopEntries, userAliases) {
   return null
 }
 
-function workspaceIds(count) {
+var WORKSPACE_BLOCK_SLOTS = 10
+
+// Connector -> block (0, 1, ...), from ~/.local/state/omarchy/monitors/workspaces.
+function parseMonitorBlocks(raw) {
+  var next = {}
+  var lines = String(raw || "").split("\n")
+  for (var i = 0; i < lines.length; i++) {
+    var fields = lines[i].split("\t")
+    if (fields.length >= 3 && fields[1] !== "") {
+      var block = parseInt(fields[0], 10)
+      if (isFinite(block) && block >= 0) next[fields[1]] = block
+    }
+  }
+  return next
+}
+
+function workspaceBlockOf(id) {
+  var n = Math.trunc(Number(id))
+  return n > 0 ? Math.floor((n - 1) / WORKSPACE_BLOCK_SLOTS) : 0
+}
+
+function workspaceSlotOf(id) {
+  var n = Math.trunc(Number(id))
+  return n > 0 ? ((n - 1) % WORKSPACE_BLOCK_SLOTS) + 1 : 0
+}
+
+function workspaceIdForSlot(slot, block) {
+  var s = Math.trunc(Number(slot))
+  var b = Math.max(0, Math.trunc(Number(block) || 0))
+  return s > 0 ? b * WORKSPACE_BLOCK_SLOTS + s : 0
+}
+
+function workspaceIds(count, block) {
   var n = clampWorkspaceCount(count)
+  var base = Math.max(0, Math.trunc(Number(block) || 0)) * WORKSPACE_BLOCK_SLOTS
   var ids = []
-  for (var i = 1; i <= n; i++) ids.push(i)
+  for (var i = 1; i <= n; i++) ids.push(base + i)
   return ids
 }
 
@@ -398,8 +431,8 @@ function workspaceById(workspaces, id) {
 // Keep the bar compact by default: show the focused workspace and every
 // occupied workspace.  "all" mirrors the launcher's configured workspace
 // count for people who use the bar as a complete workspace map.
-function workspaceBarIds(count, workspaces, focusedId, mode) {
-  var ids = workspaceIds(count)
+function workspaceBarIds(count, workspaces, focusedId, mode, block) {
+  var ids = workspaceIds(count, block)
   var visibility = String(mode || "").toLowerCase()
   if (visibility.indexOf("all") === 0) return ids
 
@@ -407,7 +440,7 @@ function workspaceBarIds(count, workspaces, focusedId, mode) {
   var focused = Math.trunc(Number(focusedId))
   for (var i = 0; i < ids.length; i++) {
     var id = ids[i]
-    var stockMinimum = visibility.indexOf("first five") === 0 && id <= 5
+    var stockMinimum = visibility.indexOf("first five") === 0 && workspaceSlotOf(id) <= 5
     if (stockMinimum || id === focused || workspaceOccupied(workspaceById(workspaces, id)))
       visible.push(id)
   }
@@ -599,8 +632,8 @@ function workspaceOccupied(workspace) {
   return !!(workspace && workspace.toplevels && workspace.toplevels.values && workspace.toplevels.values.length > 0)
 }
 
-function firstEmptyWorkspace(count, workspaces) {
-  var ids = workspaceIds(count)
+function firstEmptyWorkspace(count, workspaces, block) {
+  var ids = workspaceIds(count, block)
   for (var i = 0; i < ids.length; i++) {
     var workspace = workspaceById(workspaces, ids[i])
     if (!workspaceOccupied(workspace)) return ids[i]
@@ -834,9 +867,9 @@ function parseLaunchWorkspace(raw) {
 
 // The workspace a launch should switch to first. 0 means "stay put", which is
 // what lets a second terminal land beside the first instead of jumping away.
-function launchWorkspaceId(mode, count, workspaces) {
+function launchWorkspaceId(mode, count, workspaces, block) {
   if (parseLaunchWorkspace(mode) !== "empty") return 0
-  return firstEmptyWorkspace(count, workspaces)
+  return firstEmptyWorkspace(count, workspaces, block)
 }
 
 function findRunningToplevel(appId, entry, workspaces, userAliases) {
@@ -1199,7 +1232,21 @@ function searchPlaceholder(view, searchFirst) {
 // (/usr/share/omarchy/default/hypr/bindings/tiling.lua:22-28).
 
 function isMoveTarget(target) {
-  return /^([1-9]|special:[a-z0-9_-]+)$/.test(String(target || ""))
+  return /^([1-9][0-9]*|special:[a-z0-9_-]+)$/.test(String(target || ""))
+}
+
+function emptyWorkspaceDispatch(lua) {
+  return lua ? 'hl.dsp.focus({ workspace = "emptyn" })' : "workspace emptyn"
+}
+
+function focusWorkspaceDispatch(id, lua, monitorBlock, monitorName) {
+  var n = Math.trunc(Number(id))
+  if (!(n > 0)) return ""
+  if (!lua) return "workspace " + n
+  if (monitorName && monitorBlock !== undefined && monitorBlock !== null && workspaceBlockOf(n) === monitorBlock) {
+    return "o.workspaces.focus(" + workspaceSlotOf(n) + ", " + JSON.stringify(String(monitorName)) + ")"
+  }
+  return 'hl.dsp.focus({ workspace = "' + n + '" })'
 }
 
 function scratchpadTarget() {
@@ -1267,9 +1314,9 @@ function scratchpadLabel(info) {
 }
 
 var SESSION_ACTIONS = {
-  logout: { command: "omarchy-system-logout", prompt: "log out?", confirm: false, confirmText: "Log out" },
-  reboot: { command: "omarchy-system-reboot", prompt: "reboot?", confirm: true, confirmText: "Reboot" },
-  shutdown: { command: "omarchy-system-shutdown", prompt: "power off?", confirm: true, confirmText: "Power off" }
+  logout: { command: "omarchy-system logout", prompt: "log out?", confirm: false, confirmText: "Log out" },
+  reboot: { command: "omarchy-system reboot", prompt: "reboot?", confirm: true, confirmText: "Reboot" },
+  shutdown: { command: "omarchy-system shutdown", prompt: "power off?", confirm: true, confirmText: "Power off" }
 }
 
 function sessionAction(id) {

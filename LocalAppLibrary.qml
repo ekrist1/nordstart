@@ -22,6 +22,43 @@ Item {
     return ids
   }
 
+  // Omarchy 4.6's desktop-entries.sh emits tab-separated records:
+  //   hidden<TAB><id>
+  //   dock-click<TAB><mode><TAB><id>
+  // Fall back to plain <id> lines if an older script output is ever parsed.
+  function desktopHiddenIds(text) {
+    var ids = ({})
+    String(text || "").split(/\n/).forEach(function(line) {
+      if (!line) return
+      var fields = line.split("\t")
+      if (fields.length >= 2) {
+        if (fields[0] !== "hidden") return
+        var id = fields[fields.length - 1].trim().replace(/\.desktop$/, "")
+        if (id) ids[id] = true
+        return
+      }
+      var plain = line.trim().replace(/\.desktop$/, "")
+      if (plain) ids[plain] = true
+    })
+    return ids
+  }
+
+  function terminalCommand(entry) {
+    if (!entry || !entry.runInTerminal) return []
+    return (entry.command || []).filter(function(word) { return !/^%[a-zA-Z]$/.test(String(word)) })
+  }
+
+  function launch(desktopId, name) {
+    var id = String(desktopId || "").replace(/\.desktop$/, "")
+    if (!id) return
+    var command = root.terminalCommand(DesktopEntries.byId(id))
+    if (command.length > 0) {
+      Util.execArgv(["omarchy-launch-tui"].concat(command))
+      return
+    }
+    Util.execArgv(["uwsm-app", "--", "gtk-launch", "--", id + ".desktop"])
+  }
+
   function sortedEntries(query) {
     return AppSearch.sortedEntries(DesktopEntries.applications.values || [], query, function(entry) {
       var id = String(entry.id || "").replace(/\.desktop$/, "")
@@ -46,12 +83,12 @@ Item {
   // user overrides). A non-login process avoids profile-triggered scan loops.
   Process {
     id: hiddenScan
-    command: [root.omarchyPath + "/shell/services/hidden-entries.sh",
+    command: [root.omarchyPath + "/shell/services/desktop-entries.sh",
       [Quickshell.env("XDG_CURRENT_DESKTOP"), Quickshell.env("XDG_SESSION_DESKTOP"),
-       Quickshell.env("DESKTOP_SESSION")].join(":")]
+       Quickshell.env("DESKTOP_SESSION")].filter(function(v) { return String(v || "").length > 0 }).join(":")]
     stdout: StdioCollector { id: hiddenOutput }
     onExited: function(code) {
-      if (code === 0) root.desktopHides = root.hiddenIds(hiddenOutput.text)
+      if (code === 0) root.desktopHides = root.desktopHiddenIds(hiddenOutput.text)
     }
   }
 

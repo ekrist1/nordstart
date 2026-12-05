@@ -22,6 +22,14 @@ Panel {
   property var anchorItem: null
   property var hostWidget: null
   readonly property var barIdentity: hostWidget || root
+  readonly property int workspaceBlock: hostWidget && hostWidget.workspaceBlock !== undefined
+    ? hostWidget.workspaceBlock : 0
+  readonly property string monitorName: hostWidget && hostWidget.monitorName
+    ? String(hostWidget.monitorName) : ""
+
+  function actualWorkspaceId(slot) {
+    return Model.workspaceIdForSlot(slot, root.workspaceBlock)
+  }
 
   readonly property color contentForeground: bar ? bar.foreground : Color.foreground
   readonly property string contentFontFamily: bar ? bar.fontFamily : Style.font.family
@@ -262,9 +270,11 @@ Panel {
     Hyprland.refreshWorkspaces()
     Hyprland.refreshToplevels()
     root.focusSection = "workspaces"
-    root.focusWorkspaceId = Hyprland.focusedWorkspace ? Hyprland.focusedWorkspace.id : 1
-    if (root.focusWorkspaceId < 1 || root.focusWorkspaceId > root.workspaceCount)
-      root.focusWorkspaceId = 1
+    var activeWs = root.hostWidget && root.hostWidget.activeWorkspaceId > 0
+      ? root.hostWidget.activeWorkspaceId
+      : (Hyprland.focusedWorkspace ? Hyprland.focusedWorkspace.id : 1)
+    var activeSlot = Model.workspaceSlotOf(activeWs)
+    root.focusWorkspaceId = (activeSlot >= 1 && activeSlot <= root.workspaceCount) ? activeSlot : 1
     root.focusPinnedIndex = 0
     root.cursorActive = true
     root.resetToWorkspaces()
@@ -375,15 +385,16 @@ Panel {
   }
 
   function lookupWorkspace(id) {
-    return Model.workspaceById(Hyprland.workspaces, id)
+    return Model.workspaceById(Hyprland.workspaces, root.actualWorkspaceId(id))
   }
 
   function workspaceInfo(id) {
     var _ = Hyprland.workspaces.values
     var __ = Hyprland.activeToplevel
     var ___ = Hyprland.focusedWorkspace
+    var actual = root.actualWorkspaceId(id)
     return Model.workspacePresentation(lookupWorkspace(id), DesktopEntries, root.appNames,
-                                       Model.workspaceName(root.workspaceNames, id))
+                                       Model.workspaceName(root.workspaceNames, actual))
   }
 
   function workspaceIsOccupied(id) {
@@ -393,7 +404,10 @@ Panel {
   }
 
   function workspaceIsFocused(id) {
-    return Hyprland.focusedWorkspace !== null && Hyprland.focusedWorkspace.id === id
+    var active = root.hostWidget && root.hostWidget.activeWorkspaceId > 0
+      ? root.hostWidget.activeWorkspaceId
+      : (Hyprland.focusedWorkspace ? Hyprland.focusedWorkspace.id : 0)
+    return active === root.actualWorkspaceId(id)
   }
 
   function isWorkspaceCursor(id) {
@@ -405,20 +419,9 @@ Panel {
   }
 
   function dispatchWorkspace(id) {
-    var n = Math.trunc(Number(id))
-    if (!(n > 0)) return false
-    try {
-      Hyprland.dispatch("hl.dsp.focus({ workspace = \"" + n + "\" })")
-      return true
-    } catch (e) {
-    }
-    try {
-      Hyprland.dispatch("workspace " + n)
-      return true
-    } catch (e2) {
-    }
-    if (root.bar)
-      root.bar.run("hyprctl dispatch " + Util.shellQuote("hl.dsp.focus({ workspace = \"" + n + "\" })"))
+    var request = Model.focusWorkspaceDispatch(id, root.hyprlandUsesLua, root.workspaceBlock, root.monitorName)
+    if (!request) return false
+    dispatchRaw(request)
     return true
   }
 
@@ -464,7 +467,7 @@ Panel {
   }
 
   function activateWorkspace(id) {
-    dispatchWorkspace(id)
+    dispatchWorkspace(root.actualWorkspaceId(id))
     root.close()
   }
 
@@ -521,15 +524,16 @@ Panel {
   }
 
   function spawnApp(app, mode) {
-    var target = Model.launchWorkspaceId(mode, root.workspaceCount, Hyprland.workspaces)
+    var target = Model.launchWorkspaceId(mode, root.workspaceCount, Hyprland.workspaces, root.workspaceBlock)
     // 0 means "stay here" — that is what puts a second terminal beside the
     // first instead of throwing the user onto an empty workspace.
     if (target > 0) dispatchWorkspace(target)
-    else if (Model.parseLaunchWorkspace(mode) === "empty") Hyprland.dispatch("workspace emptyn")
+    else if (Model.parseLaunchWorkspace(mode) === "empty")
+      dispatchRaw(Model.emptyWorkspaceDispatch(root.hyprlandUsesLua))
 
-    var library = root.bar && root.bar.shell ? root.bar.shell.appLibrary : null
+    var library = root.appLibrary
     if (library && typeof library.launch === "function") library.launch(app.id, app.name)
-    else Util.execDetached("uwsm-app -- gtk-launch " + Util.shellQuote(app.id + ".desktop"))
+    else Util.execArgv(["uwsm-app", "--", "gtk-launch", "--", app.id + ".desktop"])
     root.close()
   }
 
@@ -886,12 +890,15 @@ Panel {
     var address = root.movePending === "focused" ? "" : root.movePending
     root.movePending = ""
     if (!Model.isMoveTarget(target)) return
+    var resolved = target.indexOf("special:") === 0
+      ? target
+      : String(root.actualWorkspaceId(parseInt(target, 10)))
     // Focus first, then move: the lua dispatcher moves the *focused* window,
     // and whether it accepts a `window =` selector is unverified.
     if (address) root.focusWindowAddress(address)
-    root.dispatchMoveWindow(target, root.moveFollowsWindow)
-    if (root.moveFollowsWindow && target.indexOf("special:") !== 0)
-      root.dispatchWorkspace(parseInt(target, 10))
+    root.dispatchMoveWindow(resolved, root.moveFollowsWindow)
+    if (root.moveFollowsWindow && resolved.indexOf("special:") !== 0)
+      root.dispatchWorkspace(parseInt(resolved, 10))
     root.close()
   }
 
@@ -1069,9 +1076,10 @@ Panel {
 
   function dropWindowOn(workspaceId) {
     var address = root.dragAddress
-    var target = Math.trunc(Number(workspaceId))
-    if (!address || !(target >= 1 && target <= root.workspaceCount)) return
-    if (target === root.dragSourceWorkspace) return
+    var slot = Math.trunc(Number(workspaceId))
+    if (!address || !(slot >= 1 && slot <= root.workspaceCount)) return
+    if (slot === root.dragSourceWorkspace) return
+    var target = root.actualWorkspaceId(slot)
     var home = Hyprland.focusedWorkspace ? Hyprland.focusedWorkspace.id : 0
     root.focusWindowAddress(address)
     root.dispatchMoveWindow(String(target), false)
@@ -1221,9 +1229,9 @@ Panel {
   Process {
     id: guardProc
     property string collected: ""
-    // bounded: two lines per catalog entry at most (a `when:` and a `checked:`),
-    // so ~120 for the sixty apps Omarchy curates. Fixed by the menu file, not
-    // by anything the user types.
+    // bounded: up to three lines per catalog entry (`when:`, `disabled:`,
+    // `remove.when:`), so ~250 for the apps Omarchy curates. Fixed by the menu
+    // file, not by anything the user types.
     stdout: SplitParser {
       onRead: function(data) { guardProc.collected += data + "\n" }
     }
@@ -1603,6 +1611,7 @@ Panel {
 
                         Text {
                           id: workspaceLabelText
+                          textFormat: Text.PlainText
                           width: Math.min(implicitWidth, parent.width - (wsNameText.visible ? wsNameText.implicitWidth + parent.spacing : 0))
                           text: workspaceRow.label
                           color: workspaceRow.occupied || workspaceRow.focused
@@ -1615,6 +1624,7 @@ Panel {
 
                         Text {
                           id: wsNameText
+                          textFormat: Text.PlainText
                           visible: workspaceRow.wsName !== ""
                           text: workspaceRow.wsName
                           color: root.dimForeground
@@ -1625,6 +1635,7 @@ Panel {
                       }
 
                       Text {
+                        textFormat: Text.PlainText
                         visible: workspaceRow.subtitle !== ""
                         width: parent.width
                         text: workspaceRow.subtitle
@@ -1724,6 +1735,7 @@ Panel {
                 }
 
                 Text {
+                  textFormat: Text.PlainText
                   text: Model.scratchpadLabel(root.scratchpadInfo)
                   color: root.dimForeground
                   font.family: root.contentFontFamily
@@ -1805,6 +1817,7 @@ Panel {
               }
 
               Text {
+                textFormat: Text.PlainText
                 visible: root.workspaceIsOccupied(root.focusWorkspaceId) && !previewCapture.hasContent
                 width: parent.width - Style.space(16)
                 anchors.centerIn: parent
@@ -1880,6 +1893,7 @@ Panel {
                     }
 
                     Text {
+                      textFormat: Text.PlainText
                       anchors.verticalCenter: parent.verticalCenter
                       width: parent.width - Style.space(18)
                       text: pinnedRow.modelData.name
@@ -2000,11 +2014,12 @@ Panel {
 
                   // Calculator, file and web rows have a glyph, not an app icon.
                   Text {
+                    textFormat: Text.PlainText
                     anchors.centerIn: appIcon
                     visible: appRow.isExtra
                     text: appRow.modelData.glyph || ""
                     color: Color.accent
-                    font.family: Style.bar.iconFont
+                    font.family: root.contentFontFamily
                     font.pixelSize: Style.font.icon
                   }
 
@@ -2020,6 +2035,7 @@ Panel {
 
                     Text {
                       id: appNameText
+                      textFormat: Text.PlainText
                       width: Math.min(implicitWidth, appNameRow.width)
                       text: appRow.modelData.name
                       color: root.contentForeground
@@ -2029,6 +2045,7 @@ Panel {
                     }
 
                     Text {
+                      textFormat: Text.PlainText
                       visible: appRow.isExtra && !!appRow.modelData.detail
                       width: Math.max(0, appNameRow.width - appNameText.width - appNameRow.spacing)
                       anchors.verticalCenter: parent.verticalCenter
@@ -2197,11 +2214,12 @@ Panel {
                   // (Electron and webapp classes especially), so the glyph
                   // stands in rather than leaving a hole in the row.
                   Text {
+                    textFormat: Text.PlainText
                     anchors.centerIn: windowIcon
                     visible: windowIcon.status !== Image.Ready
                     text: ""
                     color: root.dimForeground
-                    font.family: Style.bar.iconFont
+                    font.family: root.contentFontFamily
                     font.pixelSize: Style.font.icon
                   }
 
@@ -2214,6 +2232,7 @@ Panel {
                     spacing: 0
 
                     Text {
+                      textFormat: Text.PlainText
                       width: parent.width
                       text: windowRow.modelData.title || windowRow.modelData.appName
                       color: root.contentForeground
@@ -2222,6 +2241,7 @@ Panel {
                       elide: Text.ElideRight
                     }
                     Text {
+                      textFormat: Text.PlainText
                       width: parent.width
                       visible: !!windowRow.modelData.title
                       text: windowRow.modelData.appName
@@ -2241,6 +2261,7 @@ Panel {
                     spacing: Style.space(10)
 
                     Text {
+                      textFormat: Text.PlainText
                       visible: windowRow.selected
                       text: Model.windowHint(windowRow.modelData, searchInput.activeFocus)
                       color: root.dimForeground
@@ -2250,15 +2271,17 @@ Panel {
                     }
 
                     Text {
+                      textFormat: Text.PlainText
                       visible: windowRow.modelData.pinned
                       text: "󰀃"
                       color: root.dimForeground
-                      font.family: Style.bar.iconFont
+                      font.family: root.contentFontFamily
                       font.pixelSize: Style.font.bodySmall
                       anchors.verticalCenter: parent.verticalCenter
                     }
 
                     Text {
+                      textFormat: Text.PlainText
                       text: windowRow.modelData.workspaceLabel
                       color: windowRow.modelData.activated ? Color.accent : root.dimForeground
                       font.family: root.contentFontFamily
@@ -2450,6 +2473,7 @@ Panel {
                       }
 
                       Text {
+                        textFormat: Text.PlainText
                         width: parent.width - root.badgeSize - overviewIcons.width - parent.spacing * 2
                         anchors.verticalCenter: parent.verticalCenter
                         text: {
@@ -2636,6 +2660,7 @@ Panel {
                       : Math.max(Style.space(32), storeRowText.implicitHeight + Style.space(12))
 
                     Text {
+                      textFormat: Text.PlainText
                       visible: storeRow.isHeader
                       anchors.left: parent.left
                       anchors.leftMargin: Style.space(8)
@@ -2659,6 +2684,7 @@ Panel {
 
                     Text {
                       id: storeGlyph
+                      textFormat: Text.PlainText
                       visible: !storeRow.isHeader
                       anchors.verticalCenter: parent.verticalCenter
                       anchors.left: parent.left
@@ -2683,6 +2709,7 @@ Panel {
                       spacing: Style.space(2)
 
                       Text {
+                        textFormat: Text.PlainText
                         width: parent.width
                         text: storeRow.modelData.label || ""
                         color: root.contentForeground
@@ -2692,6 +2719,7 @@ Panel {
                       }
 
                       Text {
+                        textFormat: Text.PlainText
                         width: parent.width
                         visible: !!storeRow.modelData.description
                         text: storeRow.modelData.description || ""
@@ -2704,6 +2732,7 @@ Panel {
 
                     Text {
                       id: storeStateLabel
+                      textFormat: Text.PlainText
                       visible: !storeRow.isHeader
                       anchors.verticalCenter: parent.verticalCenter
                       anchors.right: parent.right
@@ -2789,6 +2818,7 @@ Panel {
                 color: Style.hoverFillFor(root.contentForeground, Color.accent)
 
                 Text {
+                  textFormat: Text.PlainText
                   anchors.verticalCenter: parent.verticalCenter
                   anchors.left: parent.left
                   anchors.leftMargin: Style.space(8)
@@ -3335,11 +3365,12 @@ Panel {
 
     // A class with no desktop entry (Electron, web apps) still gets a mark.
     Text {
+      textFormat: Text.PlainText
       anchors.centerIn: parent
       visible: tintedImage.status !== Image.Ready
       text: ""
       color: root.dimForeground
-      font.family: Style.bar.iconFont
+      font.family: root.contentFontFamily
       font.pixelSize: Math.round(tinted.height * 0.8)
     }
   }
@@ -3394,7 +3425,7 @@ Panel {
           onClicked: {
             if (iconDrag.dragged) return
             var address = iconCell.modelData.address
-            if (strip.workspaceId > 0) root.dispatchWorkspace(strip.workspaceId)
+            if (strip.workspaceId > 0) root.dispatchWorkspace(root.actualWorkspaceId(strip.workspaceId))
             if (address) root.focusWindowAddress(address)
             root.close()
           }

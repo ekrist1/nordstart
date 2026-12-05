@@ -31,6 +31,7 @@ function normalizeMenuItem(id, raw) {
     iconFont: value.iconFont || "",
     action: value.action || "",
     when: value.when || "",
+    disabled: value.disabled || "",
     isAction: !!value.action
   }
 }
@@ -117,6 +118,18 @@ function packagesFromWhen(when) {
   return out
 }
 
+function packagesFromGuards(first, second) {
+  var seen = {}
+  var out = []
+  var list = packagesFromWhen(first).concat(packagesFromWhen(second))
+  for (var i = 0; i < list.length; i++) {
+    if (seen[list[i]]) continue
+    seen[list[i]] = true
+    out.push(list[i])
+  }
+  return out
+}
+
 // One-part install leaves that are genuine actions rather than pickers.
 var META_ALLOWLIST = { webapp: { label: "Web apps" } }
 
@@ -169,6 +182,7 @@ function storeCatalog(defaultItems, userItems) {
         categoryOrder: 998,
         installAction: item.action,
         installWhen: item.when,
+        installDisabled: item.disabled,
         removeAction: metaRemoval ? metaRemoval.action : "",
         removeWhen: metaRemoval ? metaRemoval.when : "",
         // Empty, so this never suppresses a raw package of the same name.
@@ -194,9 +208,10 @@ function storeCatalog(defaultItems, userItems) {
       categoryOrder: meta.order,
       installAction: item.action,
       installWhen: item.when,
+      installDisabled: item.disabled,
       removeAction: removal ? removal.action : "",
       removeWhen: removal ? removal.when : "",
-      packages: packagesFromWhen(item.when)
+      packages: packagesFromGuards(item.disabled, item.when)
     })
   }
 
@@ -233,7 +248,7 @@ function guardLine(key, tag, expression) {
     + key + ":" + tag + ":1; else echo " + key + ":" + tag + ":0; fi\n"
 }
 
-// One script for the whole catalog, reporting `<key>:<i|r>:<0|1>` per line.
+// One script for the whole catalog, reporting `<key>:<i|d|r>:<0|1>` per line.
 function storeGuardScript(records) {
   var guards = ""
 
@@ -241,6 +256,7 @@ function storeGuardScript(records) {
     var rec = records[i]
     if (!rec || !rec.key) continue
     if (rec.installWhen) guards += guardLine(rec.key, "i", rec.installWhen)
+    if (rec.installDisabled) guards += guardLine(rec.key, "d", rec.installDisabled)
     if (rec.removeWhen) guards += guardLine(rec.key, "r", rec.removeWhen)
   }
 
@@ -269,19 +285,39 @@ function parseStoreGuards(raw) {
 
     if (!out[key]) out[key] = {}
     if (tag === "i") out[key].installable = value
+    else if (tag === "d") out[key].disabled = value
     else if (tag === "r") out[key].removable = value
   }
   return out
 }
 
-// An install guard is true when the app is missing; a remove guard is true
-// when it is present. A row with neither answered yet reads as "unknown",
-// which the UI presents as installable rather than pretending to know.
+// Omarchy 4.6 uses `disabled` on install.* rows for the installed check (true
+// when already present) and `when` for platform/region eligibility (e.g.
+// omarchy-hw-x86, omarchy-region-global). Rows whose eligibility guard failed
+// stay hidden. Legacy menus without `disabled` still treat `when` as an
+// inverted installed check, so they stay visible.
+function storeVisible(record, guards) {
+  if (!record) return false
+  if (record.installDisabled && record.installWhen) {
+    var g = (guards || {})[record.key]
+    if (g && g.installable === false) return false
+  }
+  return true
+}
+
+// In Omarchy 4.6, `disabled` is direct (true = installed). Legacy catalogs
+// without `disabled` put an inverted installed check in `installWhen`. A remove
+// guard is always direct (true = installed).
 function storeState(record, guards) {
   if (!record) return "unknown"
   var g = (guards || {})[record.key]
   if (!g) return "unknown"
 
+  if (g.disabled !== undefined) return g.disabled ? "installed" : "available"
+  if (record.installDisabled) {
+    if (g.removable !== undefined) return g.removable ? "installed" : "available"
+    return "unknown"
+  }
   if (g.installable !== undefined) return g.installable ? "available" : "installed"
   if (g.removable !== undefined) return g.removable ? "installed" : "available"
   return "unknown"
@@ -393,6 +429,7 @@ function storeRows(records, guards, pkgRows, opts) {
   var lastCategory = ""
   for (var i = 0; i < (records || []).length; i++) {
     var rec = records[i]
+    if (!storeVisible(rec, guards)) continue
     if (!matchesStoreQuery(rec, query)) continue
 
     if (rec.category !== lastCategory) {

@@ -320,3 +320,34 @@ test("lint: the key-collision scan can actually fail", () => {
   assert.equal(keyCollisions(["j"]).length, 1, "a PanelKeyCatcher-reserved key must be reported")
   assert.equal(keyCollisions(["a", "s", "a", "l"]).length, 2)
 })
+
+// ---------------------------------------------------------------------------
+// 6. Omarchy 4.6 compatibility regressions
+//
+// Style.bar.iconFont is a pixel size (int), not a font family name, and
+// Omarchy 4.6 removed hidden-entries.sh and omarchy-system-{logout,reboot,shutdown}.
+
+function findCompatIssues(source) {
+  const issues = []
+  const patterns = [
+    { re: /font\.family\s*:\s*Style\.bar\.iconFont\b/g, msg: "Style.bar.iconFont is an int pixel size, not a font family" },
+    { re: /\bhidden-entries\.sh\b/g, msg: "hidden-entries.sh was replaced by desktop-entries.sh in Omarchy 4.6" },
+    { re: /\bomarchy-system-(?:logout|reboot|shutdown)\b/g, msg: "use 'omarchy-system <action>' (Omarchy 4.6)" }
+  ]
+  for (const { re, msg } of patterns) {
+    if (re.test(source)) issues.push(msg)
+  }
+  return issues
+}
+
+test("lint: no Omarchy 4.6 removed paths/commands or Style.bar.iconFont family bindings", () => {
+  assert.equal(findCompatIssues("font.family: Style.bar.iconFont").length, 1)
+  assert.equal(findCompatIssues("shell/services/hidden-entries.sh").length, 1)
+  assert.equal(findCompatIssues("omarchy-system-shutdown").length, 1)
+  assert.equal(findCompatIssues("omarchy-system shutdown").length, 0)
+
+  for (const file of [...QML_FILES, ...JS_FILES]) {
+    const issues = findCompatIssues(read(file))
+    assert.deepEqual(issues, [], `${file}: ${issues.join("; ")}`)
+  }
+})
