@@ -36,20 +36,40 @@ BarWidget {
   readonly property var monitor: root.barScreen ? Hyprland.monitorFor(root.barScreen) : Hyprland.focusedMonitor
   readonly property string monitorName: root.monitor ? root.monitor.name : ""
   property var monitorBlocks: ({})
-  readonly property int activeWorkspaceId: root.monitor && root.monitor.activeWorkspace
-    ? root.monitor.activeWorkspace.id : root.focusedWorkspaceId
+  readonly property int activeWorkspaceId: (root.monitor && root.monitor.focused)
+    ? root.focusedWorkspaceId
+    : (root.monitor && root.monitor.activeWorkspace ? root.monitor.activeWorkspace.id : root.focusedWorkspaceId)
   readonly property int workspaceBlock: {
     var block = root.monitorBlocks[root.monitorName]
     if (block !== undefined) return block
     return root.activeWorkspaceId > 0 ? Model.workspaceBlockOf(root.activeWorkspaceId) : 0
   }
-  readonly property var visibleWorkspaceIds: {
+  readonly property var computedWorkspaceIds: {
     var _ = Hyprland.workspaces.values
     var __ = Hyprland.focusedWorkspace
     return Model.workspaceBarIds(root.workspaceCount, Hyprland.workspaces,
                                  root.activeWorkspaceId, root.workspaceBarVisibility,
                                  root.workspaceBlock, root.monitorName)
   }
+  // Kept stable across workspace switches when the set of shown IDs has not
+  // changed, so the Repeater updates `focused` in place instead of destroying
+  // and recreating every pill (and reloading every SVG icon) on each switch.
+  property var visibleWorkspaceIds: []
+
+  function syncVisibleWorkspaceIds() {
+    var next = root.computedWorkspaceIds
+    var prev = root.visibleWorkspaceIds
+    if (prev && prev.length === next.length) {
+      var same = true
+      for (var i = 0; i < next.length; i++) {
+        if (prev[i] !== next[i]) { same = false; break }
+      }
+      if (same) return
+    }
+    root.visibleWorkspaceIds = next
+  }
+
+  onComputedWorkspaceIdsChanged: syncVisibleWorkspaceIds()
   readonly property bool opened: panelLoader.item ? panelLoader.item.opened === true : false
   readonly property bool popoutSwitchClosing: panelLoader.item ? panelLoader.item.popoutSwitchClosing === true : false
   readonly property Item openPanelIndicatorItem: launcherButton
@@ -277,13 +297,17 @@ BarWidget {
     switchOverlay.flash(id)
   }
 
-  Component.onCompleted: root.lastFocusedWorkspaceId = root.focusedWorkspaceId
+  Component.onCompleted: {
+    root.lastFocusedWorkspaceId = root.focusedWorkspaceId
+    root.syncVisibleWorkspaceIds()
+  }
 
   Connections {
     target: Hyprland
     function onRawEvent(event) {
       var name = event ? String(event.name) : ""
-      var switched = name === "workspacev2" && root.monitor !== null && root.monitor.focused
+      var multiMonitor = Hyprland.monitors && Hyprland.monitors.values && Hyprland.monitors.values.length > 1
+      var switched = multiMonitor && name === "workspacev2" && root.monitor !== null && root.monitor.focused
       if (switched || name === "moveworkspacev2" || name === "changeworkspaceid") {
         Hyprland.refreshMonitors()
         Hyprland.refreshWorkspaces()
@@ -428,9 +452,21 @@ BarWidget {
         readonly property bool firstGuest: Model.workspaceBlockOf(workspaceId) !== root.workspaceBlock
           && index > 0
           && Model.workspaceBlockOf(root.visibleWorkspaceIds[index - 1]) === root.workspaceBlock
-        readonly property var info: root.workspaceInfo(workspaceId)
+        readonly property var workspace: {
+          var _ = Hyprland.workspaces.values
+          return root.workspaceById(workspaceId)
+        }
+        readonly property var info: {
+          var _ = workspace && workspace.toplevels ? workspace.toplevels.values : null
+          var __ = Hyprland.activeToplevel
+          return root.workspaceInfo(workspaceId)
+        }
         readonly property bool focused: root.activeWorkspaceId === workspaceId
-        readonly property string appIcon: root.workspaceIcon(workspaceId)
+        readonly property string appIcon: {
+          var _ = workspace && workspace.toplevels ? workspace.toplevels.values : null
+          var __ = Hyprland.activeToplevel
+          return root.workspaceIcon(workspaceId)
+        }
         readonly property bool hovered: pillMouse.containsMouse
         readonly property color ink: root.bar ? root.bar.barForeground : Color.foreground
         // On a filled tile the label has to invert; an empty workspace fades

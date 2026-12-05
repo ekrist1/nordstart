@@ -45,6 +45,7 @@ Panel {
   readonly property var appUsage: Model.parseUsage(setting("appUsage", null))
   readonly property bool rankByUsage: String(setting("appOrder", "Recent first")).toLowerCase().indexOf("alpha") < 0
   readonly property var pinned: {
+    if (!root.opened) return []
     var _ = Hyprland.workspaces.values
     var __ = Hyprland.focusedWorkspace
     var ___ = Hyprland.activeToplevel
@@ -147,14 +148,13 @@ Panel {
     : ({ before: [], after: [] })
   readonly property var catalog: root.searchExtras.before.concat(root.appCatalog).concat(root.searchExtras.after)
   readonly property var appCatalog: {
+    if (!root.opened || !root.browsingApps) return []
     var lib = root.appLibrary
     var _ = DesktopEntries.applications.values
     var __ = Hyprland.workspaces.values
     var ___ = Hyprland.activeToplevel
     if (!lib || typeof lib.sortedEntries !== "function") return []
-    // Only annotate running state when the list is actually on screen —
-    // otherwise every window focus change would re-walk the catalog.
-    var index = (root.opened && root.browsingApps) ? Model.toplevelIndex(Hyprland.workspaces) : null
+    var index = Model.toplevelIndex(Hyprland.workspaces)
     var rows = lib.sortedEntries(root.searchQuery)
     if (root.rankByUsage)
       rows = Model.rankAppRows(rows, root.appUsage, root.nowSeconds(), root.searchQuery)
@@ -398,6 +398,7 @@ Panel {
   }
 
   function workspaceInfo(id) {
+    if (!root.opened) return { name: "empty", subtitle: "", occupied: false, workspaceName: "" }
     var _ = Hyprland.workspaces.values
     var __ = Hyprland.activeToplevel
     var ___ = Hyprland.focusedWorkspace
@@ -407,6 +408,7 @@ Panel {
   }
 
   function workspaceIsOccupied(id) {
+    if (!root.opened) return false
     var _ = Hyprland.workspaces.values
     var __ = Hyprland.focusedWorkspace
     return Model.workspaceOccupied(lookupWorkspace(id))
@@ -649,6 +651,7 @@ Panel {
   }
 
   function workspaceWindowIcons(id, max) {
+    if (!root.opened) return { items: [], extra: 0 }
     var _ = Hyprland.workspaces.values
     var __ = Hyprland.activeToplevel
     return Model.workspaceWindowIcons(root.lookupWorkspace(id), DesktopEntries, root.appAliases, max)

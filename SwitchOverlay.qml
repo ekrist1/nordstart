@@ -34,7 +34,9 @@ PanelWindow {
   exclusionMode: ExclusionMode.Ignore
   WlrLayershell.layer: WlrLayer.Overlay
   WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-  WlrLayershell.namespace: "nordstart-switch"
+  // Reuse omarchy-osd so Hyprland's no_anim layer rule applies and doesn't
+  // stack a 320ms compositor fade on top of our own opacity/scale animation.
+  WlrLayershell.namespace: "omarchy-osd"
   implicitWidth: card.width
   implicitHeight: card.height
   mask: Region {}
