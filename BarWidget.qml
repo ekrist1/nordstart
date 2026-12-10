@@ -640,7 +640,10 @@ BarWidget {
         id: launcherGlyph
         anchors.centerIn: parent
         columns: 3
-        rowSpacing: Math.max(1, Math.round(width * 0.14))
+        // Derived from the icon canvas, never from the Grid's own width: the
+        // width depends on the spacing, so binding spacing to width is a
+        // polish() loop that keeps the bar from settling its layout.
+        rowSpacing: Math.max(1, Math.round(Style.bar.iconCanvas * 0.14))
         columnSpacing: rowSpacing
         readonly property int cell: Math.max(2, Math.floor((Style.bar.iconCanvas - rowSpacing * 2) / 3))
 
